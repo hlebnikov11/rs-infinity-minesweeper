@@ -164,7 +164,11 @@ struct Game {
 
 fn starting_generated() -> HashSet<(i32, i32)> {
     let mut generated = HashSet::new();
-    generated.insert((0, 0));
+    for y in -1..=1 {
+        for x in -1..=1 {
+            generated.insert((x, y));
+        }
+    }
     generated
 }
 
@@ -1365,13 +1369,16 @@ mod tests {
     #[test]
     fn starting_island_and_void_interactions() {
         let mut g = test_game(1, 0);
-        assert_eq!(g.generated.len(), 1);
-        assert!(g.generated.contains(&(0, 0)));
-        assert!(!g.generated.contains(&(1, 0)));
-        assert!(!g.generated.contains(&(0, 1)));
-        assert!(!g.generated.contains(&(-1, 0)));
+        assert_eq!(g.generated.len(), 9);
+        for y in -1..=1 {
+            for x in -1..=1 {
+                assert!(g.generated.contains(&(x, y)));
+            }
+        }
+        assert!(!g.generated.contains(&(2, 0)));
+        assert!(!g.generated.contains(&(0, 2)));
+        assert!(!g.generated.contains(&(-2, 0)));
         assert!(!g.generated.contains(&(4, 0)));
-        assert!(!g.generated.contains(&(0, 4)));
 
         // Clicking/flagging void cells is ignored.
         g.reveal(4, 0);
@@ -1388,11 +1395,11 @@ mod tests {
         assert_eq!(generated_cell_at(&g, 0, 0), Some((0, 0)));
         assert_eq!(generated_cell_at(&g, 4 * 2, 0), None);
 
-        // Clicking the single starting cell starts the game and expands the field.
+        // Clicking a starting island cell starts the game and expands the field.
         g.reveal(0, 0);
         assert_eq!(g.safe_zone, Some((0, 0)));
         assert!(g.revealed.contains(&(0, 0)));
-        assert!(g.generated.len() > 1);
+        assert!(g.generated.len() > 9);
         assert!(g.generated.contains(&(2, 2)));
     }
 
@@ -1503,12 +1510,12 @@ mod tests {
     #[test]
     fn reveal_at_starting_island_edge_expands_outward() {
         let mut g = test_game(11, 0);
-        g.reveal(0, 0);
-        assert_eq!(g.safe_zone, Some((0, 0)));
-        assert!(g.revealed.contains(&(0, 0)));
-        assert!(g.generated.contains(&(2, 2)));
-        assert!(g.generated.contains(&(-2, -2)));
-        assert!(g.generated.len() > 1);
+        g.reveal(1, 1);
+        assert_eq!(g.safe_zone, Some((1, 1)));
+        assert!(g.revealed.contains(&(1, 1)));
+        assert!(g.generated.contains(&(3, 3)));
+        assert!(g.generated.contains(&(-1, -1)));
+        assert!(g.generated.len() > 9);
     }
 
     #[test]
