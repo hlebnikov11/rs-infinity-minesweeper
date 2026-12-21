@@ -12,7 +12,7 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use net::{MatchConfig, NetConn, NetMode, NetMsg};
+use net::{DiscoveredHost, DiscoveryClient, HostDiscovery, MatchConfig, NetConn, NetMode, NetMsg};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -968,9 +968,9 @@ fn get_cell_view(
     y: i32,
     is_hover: bool,
     chord_hint: Option<bool>,
-) -> (Option<&'static str>, char, Style) {
+) -> (Option<&'static str>, char, Style, Option<Style>) {
     if !game.generated.contains(&(x, y)) {
-        return (None, ' ', Style::default());
+        return (None, ' ', Style::default(), None);
     }
     let parity = (x as i64 + y as i64).rem_euclid(2) == 1;
     let is_revealed = game.revealed.contains(&(x, y));
@@ -1000,22 +1000,26 @@ fn get_cell_view(
                 .fg(Color::White)
                 .bg(Color::Red)
                 .add_modifier(Modifier::BOLD),
+            None,
         );
     }
 
+    let closed_fg = if parity {
+        Color::Indexed(241)
+    } else {
+        Color::Indexed(238)
+    };
+
     if is_flagged && !is_revealed {
+        // Флаг рисуется поверх закрытой клетки: сама заливка `░` и её цвет
+        // остаются как у обычной закрытой клетки, меняется только глиф.
+        let fill_style = style.fg(closed_fg);
         if game.game_over && !is_mine {
-            return (
-                Some("✕"),
-                ' ',
-                style.fg(Color::Red).add_modifier(Modifier::BOLD),
-            );
+            let glyph_style = style.fg(Color::Red).add_modifier(Modifier::BOLD);
+            return (Some("✕"), '░', fill_style, Some(glyph_style));
         }
-        return (
-            Some("⚑"),
-            ' ',
-            style.fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        );
+        let glyph_style = style.fg(Color::Yellow).add_modifier(Modifier::BOLD);
+        return (Some("⚑"), '░', fill_style, Some(glyph_style));
     }
 
     if is_revealed {
@@ -1024,11 +1028,12 @@ fn get_cell_view(
                 Some("●"),
                 ' ',
                 style.fg(Color::Red).add_modifier(Modifier::BOLD),
+                None,
             );
         }
         let mines = game.count_mines(x, y);
         if mines == 0 {
-            return (None, ' ', style);
+            return (None, ' ', style, None);
         }
         if game.fog {
             if let Some((fx, fy)) = game.hover.or(game.last_click) {
@@ -1036,7 +1041,7 @@ fn get_cell_view(
                     .abs()
                     .max((y as i64 - fy as i64).abs());
                 if distance > 7 {
-                    return (Some("·"), ' ', style.fg(Color::DarkGray));
+                    return (Some("·"), ' ', style.fg(Color::DarkGray), None);
                 }
             }
         }
@@ -1055,6 +1060,7 @@ fn get_cell_view(
             Some(glyph),
             ' ',
             style.fg(color).add_modifier(Modifier::BOLD),
+            None,
         );
     }
 
@@ -1063,15 +1069,11 @@ fn get_cell_view(
             Some("●"),
             ' ',
             style.fg(Color::Red).add_modifier(Modifier::BOLD),
+            None,
         );
     }
 
-    let fg = if parity {
-        Color::Indexed(241)
-    } else {
-        Color::Indexed(238)
-    };
-    (None, '░', style.fg(fg))
+    (None, '░', style.fg(closed_fg), None)
 }
 
 fn cell_at(game: &Game, column: u16, row: u16) -> Option<(i32, i32)> {
@@ -1523,7 +1525,14 @@ fn draw_ui(f: &mut Frame, game: &mut Game) {
             } else {
                 None
             };
-            let (glyph, fill, style) = get_cell_view(game, gx, gy, is_hover, hint);
+            let (glyph, fill, style, glyph_style) = get_cell_view(game, gx, gy, is_hover, hint);
+            let fill_run = |n: usize| {
+                if fill == '░' {
+                    SHADE[n]
+                } else {
+                    BLANK[n]
+                }
+            };
 
             let glyph_pos = left_pad as u16;
             let mut rendered_glyph = false;
@@ -1532,24 +1541,19 @@ fn draw_ui(f: &mut Frame, game: &mut Game) {
                     if glyph_pos < seg_w {
                         let before = glyph_pos as usize;
                         if before > 0 {
-                            spans.push(Span::styled(BLANK[before], style));
+                            spans.push(Span::styled(fill_run(before), style));
                         }
-                        spans.push(Span::styled(g, style));
+                        spans.push(Span::styled(g, glyph_style.unwrap_or(style)));
                         let after = seg_w as usize - before - 1;
                         if after > 0 {
-                            spans.push(Span::styled(BLANK[after], style));
+                            spans.push(Span::styled(fill_run(after), style));
                         }
                         rendered_glyph = true;
                     }
                 }
             }
             if !rendered_glyph {
-                let fill_str = if fill == '░' {
-                    SHADE[seg_w as usize]
-                } else {
-                    BLANK[seg_w as usize]
-                };
-                spans.push(Span::styled(fill_str, style));
+                spans.push(Span::styled(fill_run(seg_w as usize), style));
             }
             sx += seg_w;
         }
@@ -2082,6 +2086,10 @@ struct App {
     lan_ip: String,
     join_input: String,
     join_error: Option<String>,
+    discovery: Option<DiscoveryClient>,
+    discovered: Vec<DiscoveredHost>,
+    discovered_sel: usize,
+    host_discovery: Option<HostDiscovery>,
     game: Game,
     net: Option<NetState>,
     last_timer_tick: u64,
@@ -2103,6 +2111,10 @@ impl App {
             lan_ip: "127.0.0.1".to_string(),
             join_input: String::new(),
             join_error: None,
+            discovery: None,
+            discovered: Vec::new(),
+            discovered_sel: 0,
+            host_discovery: None,
             game: Game::new(),
             net: None,
             last_timer_tick: 0,
@@ -2112,7 +2124,10 @@ impl App {
     }
 
     fn network_active(&self) -> bool {
-        self.listener.is_some() || self.net.is_some()
+        self.listener.is_some()
+            || self.net.is_some()
+            || self.discovery.is_some()
+            || self.host_discovery.is_some()
     }
 
     fn close_connection(&mut self) {
@@ -2125,6 +2140,10 @@ impl App {
         self.close_connection();
         self.net = None;
         self.listener = None;
+        self.host_discovery = None;
+        self.discovery = None;
+        self.discovered.clear();
+        self.discovered_sel = 0;
         self.host_config = None;
         self.join_error = None;
         self.join_input.clear();
@@ -2135,6 +2154,10 @@ impl App {
         self.close_connection();
         self.net = None;
         self.listener = None;
+        self.host_discovery = None;
+        self.discovery = None;
+        self.discovered.clear();
+        self.discovered_sel = 0;
         self.game = new_single_game(&self.single_opts);
         self.last_timer_tick = 0;
         self.last_timer_redraw = Instant::now();
@@ -2158,18 +2181,35 @@ impl App {
             .unwrap_or_else(|| "127.0.0.1".to_string());
         self.listener = Some(listener);
         self.host_config = Some(self.host_opts.config(random_seed()));
+        self.host_discovery = HostDiscovery::new(self.listen_port).ok();
+        self.discovery = None;
+        self.discovered.clear();
+        self.discovered_sel = 0;
         self.join_error = None;
         self.screen = Screen::Lobby;
         Ok(())
     }
 
+    fn start_join_search(&mut self) {
+        self.join_input.clear();
+        self.join_error = None;
+        self.discovered.clear();
+        self.discovered_sel = 0;
+        self.discovery = DiscoveryClient::new().ok();
+        self.screen = Screen::JoinInput;
+    }
+
     fn try_join(&mut self) {
-        match join_host(&self.join_input) {
+        let target = join_target(&self.join_input, &self.discovered, self.discovered_sel);
+        match join_host(&target) {
             Ok((conn, config)) => {
                 self.game = new_match_game(&config);
                 self.net = Some(NetState::new(Role::Client, config, conn));
                 self.join_error = None;
                 self.join_input.clear();
+                self.discovery = None;
+                self.discovered.clear();
+                self.discovered_sel = 0;
                 self.last_timer_tick = 0;
                 self.screen = Screen::Playing;
             }
@@ -2181,6 +2221,30 @@ impl App {
 
     fn pump_network(&mut self) -> bool {
         let mut dirty = false;
+        if self.screen == Screen::Lobby {
+            if let Some(host_disc) = self.host_discovery.as_ref() {
+                host_disc.poll();
+            }
+        }
+        if self.screen == Screen::JoinInput {
+            let now = Instant::now();
+            let update = if let Some(disc) = self.discovery.as_mut() {
+                if disc.tick(now) {
+                    Some(disc.hosts().to_vec())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(hosts) = update {
+                self.discovered = hosts;
+                if self.discovered_sel >= self.discovered.len() {
+                    self.discovered_sel = self.discovered.len().saturating_sub(1);
+                }
+                dirty = true;
+            }
+        }
         if self.screen == Screen::Lobby {
             let accepted = if let Some(listener) = self.listener.as_ref() {
                 match listener.accept() {
@@ -2869,9 +2933,7 @@ fn activate_menu_row(app: &mut App, row: usize) -> bool {
             false
         }
         9 => {
-            app.join_input.clear();
-            app.join_error = None;
-            app.screen = Screen::JoinInput;
+            app.start_join_search();
             false
         }
         10 => true,
@@ -3061,12 +3123,28 @@ fn handle_app_key(app: &mut App, key: KeyEvent) -> bool {
         },
         Screen::JoinInput => match key.code {
             KeyCode::Esc => {
+                app.discovery = None;
+                app.discovered.clear();
+                app.discovered_sel = 0;
                 app.screen = Screen::Menu;
                 app.join_error = None;
                 false
             }
             KeyCode::Enter => {
                 app.try_join();
+                false
+            }
+            KeyCode::Up => {
+                if !app.discovered.is_empty() {
+                    app.discovered_sel =
+                        (app.discovered_sel + app.discovered.len() - 1) % app.discovered.len();
+                }
+                false
+            }
+            KeyCode::Down => {
+                if !app.discovered.is_empty() {
+                    app.discovered_sel = (app.discovered_sel + 1) % app.discovered.len();
+                }
                 false
             }
             KeyCode::Backspace => {
@@ -3277,39 +3355,100 @@ fn draw_host_setup(f: &mut Frame, app: &App) {
     render_panel(f, area, " СОЗДАТЬ КОМНАТУ (HOST) ", lines);
 }
 
+fn join_target(input: &str, discovered: &[DiscoveredHost], selected: usize) -> String {
+    if input.trim().is_empty() {
+        discovered
+            .get(selected)
+            .map(|host| host.addr.to_string())
+            .unwrap_or_default()
+    } else {
+        input.to_string()
+    }
+}
+
 fn draw_join_input(f: &mut Frame, app: &App) {
-    let area = centered_panel(f.area(), 72, 13);
     let mut lines = vec![
         Line::from(""),
         Line::from(Span::styled(
-            "  Введите адрес хоста (IP[:порт]):",
-            Style::default().fg(Color::Gray),
+            "  Поиск хостов в локальной сети...",
+            Style::default().fg(Color::Cyan),
         )),
-        Line::from(""),
-        Line::from(Span::styled(
-            format!("  > {}_", app.join_input),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
     ];
+    if app.discovered.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  Пока никого не найдено — хост должен быть в лобби",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        const MAX_VISIBLE: usize = 5;
+        let len = app.discovered.len();
+        let sel = app.discovered_sel.min(len - 1);
+        let start = if len <= MAX_VISIBLE {
+            0
+        } else {
+            let half = MAX_VISIBLE / 2;
+            sel.saturating_sub(half).min(len - MAX_VISIBLE)
+        };
+        for (idx, host) in app
+            .discovered
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(MAX_VISIBLE)
+        {
+            let selected = idx == sel;
+            let style = if selected {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            let prefix = if selected { "  > " } else { "    " };
+            let suffix = if host.addr.ip().is_loopback() {
+                " (этот ПК)"
+            } else {
+                ""
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{prefix}{}  {}{suffix}", host.addr, host.name),
+                style,
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  Вручную (IP[:порт]):",
+        Style::default().fg(Color::Gray),
+    )));
+    lines.push(Line::from(Span::styled(
+        format!("  > {}_", app.join_input),
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
     if let Some(err) = &app.join_error {
         lines.push(Line::from(Span::styled(
             format!("  {}", err),
             Style::default().fg(Color::Red),
         )));
+        lines.push(Line::from(Span::styled(
+            "  На хосте должен быть открыт TCP 7777 (и UDP 7778 для поиска)",
+            Style::default().fg(Color::DarkGray),
+        )));
     } else {
         lines.push(Line::from(Span::styled(
-            "  Пустой ввод + Enter = 127.0.0.1:7777",
+            "  Пустой Enter: выбранный хост (или 127.0.0.1:7777)",
             Style::default().fg(Color::DarkGray),
         )));
     }
-    lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "  Enter: подключиться | Backspace: стереть | Esc: назад",
+        "  ↑/↓: выбор хоста | Enter: подключиться | Backspace: стереть | Esc: назад",
         Style::default().fg(Color::DarkGray),
     )));
+    let height = (lines.len() as u16 + 2).clamp(10, 24);
+    let area = centered_panel(f.area(), 78, height);
     render_panel(f, area, " ПОДКЛЮЧИТЬСЯ (JOIN) ", lines);
 }
 
@@ -3341,6 +3480,18 @@ fn draw_lobby(f: &mut Frame, app: &App) {
         )),
         Line::from(""),
     ];
+    if app.host_discovery.is_some() {
+        lines.push(Line::from(Span::styled(
+            "  Комната находится автоматически в меню «Подключиться (LAN Join)»",
+            Style::default().fg(Color::Gray),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  Авто-поиск недоступен (UDP 7778 занят) — используйте адрес выше",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    lines.push(Line::from(""));
     if let Some(cfg) = &app.host_config {
         lines.push(Line::from(Span::styled(
             format!(
@@ -3363,7 +3514,7 @@ fn draw_lobby(f: &mut Frame, app: &App) {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "  Esc / q — отменить ожидание",
+        "  Firewall хоста: TCP 7777 и UDP 7778 | Esc / q — отменить ожидание",
         Style::default().fg(Color::DarkGray),
     )));
     render_panel(f, area, " ЛОББИ ", lines);
@@ -4665,6 +4816,79 @@ mod tests {
             },
         );
         assert_eq!(g.hover, Some((1, 1)));
+    }
+
+    #[test]
+    fn flagged_closed_cell_keeps_shade_and_overlays_flag() {
+        let mut g = test_game(5, 0);
+        let (x, y) = *g
+            .generated
+            .iter()
+            .find(|&&(cx, cy)| !g.is_mine(cx, cy))
+            .expect("no safe generated cell");
+        assert!(!g.revealed.contains(&(x, y)));
+
+        // Обычная закрытая клетка: заливка и цвет по чётности.
+        let (glyph, fill, fill_style, glyph_style) = get_cell_view(&g, x, y, false, None);
+        assert_eq!(glyph, None);
+        assert_eq!(fill, '░');
+        assert!(glyph_style.is_none());
+        let parity = (x as i64 + y as i64).rem_euclid(2) == 1;
+        let expected_fg = if parity {
+            Color::Indexed(241)
+        } else {
+            Color::Indexed(238)
+        };
+        assert_eq!(fill_style.fg, Some(expected_fg));
+
+        // С флагом клетка сохраняет ту же заливку `░` и тот же цвет,
+        // а глиф рисуется поверх отдельным жёлтым стилем.
+        g.flagged.insert((x, y));
+        let (glyph, fill, fill_style, glyph_style) = get_cell_view(&g, x, y, false, None);
+        assert_eq!(glyph, Some("⚑"));
+        assert_eq!(fill, '░');
+        assert_eq!(fill_style.fg, Some(expected_fg));
+        let glyph_style = glyph_style.expect("flag must have its own glyph style");
+        assert_eq!(glyph_style.fg, Some(Color::Yellow));
+
+        // Неверный флаг на GAME OVER: красный крест поверх той же заливки.
+        g.game_over = true;
+        let (glyph, fill, fill_style, glyph_style) = get_cell_view(&g, x, y, false, None);
+        assert_eq!(glyph, Some("✕"));
+        assert_eq!(fill, '░');
+        assert_eq!(fill_style.fg, Some(expected_fg));
+        assert_eq!(
+            glyph_style.expect("wrong flag glyph style").fg,
+            Some(Color::Red)
+        );
+
+        // Открытая клетка по-прежнему без заливки `░`.
+        g.game_over = false;
+        g.flagged.clear();
+        g.revealed.insert((x, y));
+        let (_, fill, _, _) = get_cell_view(&g, x, y, false, None);
+        assert_eq!(fill, ' ');
+    }
+
+    #[test]
+    fn join_target_prefers_manual_input_and_falls_back_to_selected() {
+        let hosts = vec![
+            DiscoveredHost {
+                addr: "192.168.0.158:7777".parse().unwrap(),
+                name: "fedora".to_string(),
+                last_seen: Instant::now(),
+            },
+            DiscoveredHost {
+                addr: "192.168.0.192:7777".parse().unwrap(),
+                name: "home-pc".to_string(),
+                last_seen: Instant::now(),
+            },
+        ];
+        assert_eq!(join_target("", &hosts, 1), "192.168.0.192:7777");
+        assert_eq!(join_target("   ", &hosts, 0), "192.168.0.158:7777");
+        assert_eq!(join_target("10.0.0.5:9000", &hosts, 1), "10.0.0.5:9000");
+        assert_eq!(join_target("", &[], 0), "");
+        assert_eq!(join_target("", &hosts, 99), "");
     }
 
     #[test]
