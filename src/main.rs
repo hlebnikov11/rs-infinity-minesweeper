@@ -55,6 +55,10 @@ fn cell_size(level: u8) -> (u16, u16) {
     }
 }
 
+fn format_mmss(total_secs: u64) -> String {
+    format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Progress {
     best: usize,
@@ -241,15 +245,20 @@ struct Game {
     track_progress: bool,
     peer_progress: Option<(usize, usize)>,
     net_note: Option<String>,
+    no_chord: bool,
+    no_flags: bool,
+    fog: bool,
+    won: bool,
+    time_up: bool,
+    result_note: Option<String>,
+    last_click: Option<(i32, i32)>,
 }
 
 fn finite_bounds(finite: Option<(u16, u16)>) -> Option<(i32, i32, i32, i32)> {
     let (w, h) = finite?;
     let w = w.max(1) as i32;
     let h = h.max(1) as i32;
-    let x0 = -(w / 2);
-    let y0 = -(h / 2);
-    Some((x0, y0, x0 + w, y0 + h))
+    Some((0, 0, w, h))
 }
 
 fn initial_generated(finite: Option<(u16, u16)>) -> HashSet<(i32, i32)> {
@@ -324,6 +333,13 @@ impl Game {
             track_progress: true,
             peer_progress: None,
             net_note: None,
+            no_chord: false,
+            no_flags: false,
+            fog: false,
+            won: false,
+            time_up: false,
+            result_note: None,
+            last_click: None,
         }
     }
 
@@ -349,11 +365,7 @@ impl Game {
             Some((config.width.max(4), config.height.max(4)))
         };
         self.time_limit = config.time_limit;
-        self.started_at = if config.time_limit > 0 {
-            Some(Instant::now())
-        } else {
-            None
-        };
+        self.started_at = None;
         self.scale = DEFAULT_SCALE;
         self.camera = (0, 0);
         self.generated = initial_generated(self.finite);
@@ -376,6 +388,13 @@ impl Game {
         self.art_max_scroll = 0;
         self.peer_progress = None;
         self.net_note = None;
+        self.no_chord = false;
+        self.no_flags = false;
+        self.fog = false;
+        self.won = false;
+        self.time_up = false;
+        self.result_note = None;
+        self.last_click = None;
     }
 
     fn in_bounds(&self, x: i32, y: i32) -> bool {
@@ -446,11 +465,17 @@ impl Game {
         }
     }
 
+    fn allows_best(&self) -> bool {
+        self.finite.is_none() && self.density >= 15
+    }
+
     fn finish_game_over(&mut self) {
         self.game_over = true;
         self.popup_visible = true;
         self.pressed = None;
-        self.update_best();
+        if self.track_progress && self.allows_best() {
+            self.update_best();
+        }
         if !arts::is_unlocked(self.selected_idx, self.best, self.total_opened) {
             self.selected_idx = (0..CHARACTERS.len())
                 .find(|&i| arts::is_unlocked(i, self.best, self.total_opened))
@@ -458,6 +483,28 @@ impl Game {
         }
         self.viewed_idx = self.selected_idx;
         self.art_scroll = 0;
+        if self.track_progress {
+            self.save_progress();
+        }
+    }
+
+    fn finish_time_up(&mut self) {
+        if self.game_over {
+            return;
+        }
+        self.time_up = true;
+        self.game_over = true;
+        self.popup_visible = true;
+        self.pressed = None;
+        self.art_scroll = 0;
+        self.result_note = Some(if self.finite.is_some() {
+            "Время вышло — поражение".to_string()
+        } else {
+            format!(
+                "Время вышло! Time Attack: открыто {} клеток",
+                self.revealed.len()
+            )
+        });
         if self.track_progress {
             self.save_progress();
         }
@@ -496,12 +543,18 @@ impl Game {
         {
             return newly_revealed;
         }
+        if self.started_at.is_none() {
+            self.started_at = Some(Instant::now());
+        }
         if self.safe_zone.is_none() {
             self.safe_zone = Some((x, y));
         }
         if self.is_mine(x, y) {
             self.exploded = Some((x, y));
             self.finish_game_over();
+            if self.track_progress {
+                self.result_note = Some("Ты наступил на мину".to_string());
+            }
             return newly_revealed;
         }
 
@@ -536,8 +589,23 @@ impl Game {
         if self.track_progress {
             let newly = newly_revealed.len();
             self.total_opened = self.total_opened.saturating_add(newly);
-            self.update_best();
+            if self.allows_best() {
+                self.update_best();
+            }
             self.check_unlocks();
+            if !self.game_over && self.is_complete() {
+                self.game_over = true;
+                self.popup_visible = true;
+                self.pressed = None;
+                self.won = true;
+                self.viewed_idx = self.selected_idx;
+                self.art_scroll = 0;
+                self.result_note = Some(format!(
+                    "Победа! Время: {}",
+                    format_mmss(self.elapsed_secs() as u64)
+                ));
+                self.save_progress();
+            }
         }
         newly_revealed
     }
@@ -548,7 +616,8 @@ impl Game {
 
     fn chord_collect(&mut self, x: i32, y: i32) -> Vec<(i32, i32)> {
         let mut newly_revealed = Vec::new();
-        if self.game_over
+        if self.no_chord
+            || self.game_over
             || !self.generated.contains(&(x, y))
             || !self.revealed.contains(&(x, y))
             || self.is_mine(x, y)
@@ -592,7 +661,11 @@ impl Game {
     }
 
     fn toggle_flag(&mut self, x: i32, y: i32) {
-        if self.game_over || !self.generated.contains(&(x, y)) || self.revealed.contains(&(x, y)) {
+        if self.no_flags
+            || self.game_over
+            || !self.generated.contains(&(x, y))
+            || self.revealed.contains(&(x, y))
+        {
             return;
         }
         if !self.flagged.remove(&(x, y)) {
@@ -632,6 +705,9 @@ impl Game {
     }
 
     fn apply_remote_reveal(&mut self, x: i32, y: i32) {
+        if self.started_at.is_none() {
+            self.started_at = Some(Instant::now());
+        }
         if self.revealed.insert((x, y)) {
             self.generate_around(x, y, 2);
         }
@@ -670,6 +746,18 @@ impl Game {
 
     fn progress_counts(&self) -> (usize, usize) {
         (self.revealed.len(), self.total_safe_cells().unwrap_or(0))
+    }
+
+    fn remaining_safe(&self) -> Option<usize> {
+        self.total_safe_cells()
+            .map(|total| total.saturating_sub(self.revealed.len()))
+    }
+
+    fn total_mines(&self) -> Option<usize> {
+        let (w, h) = self.finite?;
+        let total_cells = w as usize * h as usize;
+        self.total_safe_cells()
+            .map(|safe| total_cells.saturating_sub(safe))
     }
 
     fn is_complete(&self) -> bool {
@@ -752,7 +840,11 @@ impl Game {
 
     fn center_start_if_needed(&mut self) {
         if self.needs_center && self.board_inner.width > 0 && self.board_inner.height > 0 {
-            self.recenter((0, 0));
+            let target = match self.finite {
+                Some((w, h)) => (w as i32 / 2, h as i32 / 2),
+                None => (0, 0),
+            };
+            self.recenter(target);
             self.needs_center = false;
         }
     }
@@ -893,6 +985,16 @@ fn get_cell_view(
         let mines = game.count_mines(x, y);
         if mines == 0 {
             return (None, ' ', style);
+        }
+        if game.fog {
+            if let Some((fx, fy)) = game.hover.or(game.last_click) {
+                let distance = (x as i64 - fx as i64)
+                    .abs()
+                    .max((y as i64 - fy as i64).abs());
+                if distance > 7 {
+                    return (Some("·"), ' ', style.fg(Color::DarkGray));
+                }
+            }
         }
         let color = match mines {
             1 => Color::Blue,
@@ -1092,8 +1194,9 @@ fn handle_mouse(game: &mut Game, me: MouseEvent) {
     match me.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             if let Some((gx, gy)) = cell {
+                game.last_click = Some((gx, gy));
                 if game.revealed.contains(&(gx, gy)) {
-                    if !game.is_mine(gx, gy) && game.count_mines(gx, gy) > 0 {
+                    if !game.no_chord && !game.is_mine(gx, gy) && game.count_mines(gx, gy) > 0 {
                         game.pressed = Some((gx, gy, MouseButton::Left));
                     }
                 } else {
@@ -1106,8 +1209,9 @@ fn handle_mouse(game: &mut Game, me: MouseEvent) {
         }
         MouseEventKind::Down(MouseButton::Right) => {
             if let Some((gx, gy)) = cell {
+                game.last_click = Some((gx, gy));
                 if game.revealed.contains(&(gx, gy)) {
-                    if !game.is_mine(gx, gy) && game.count_mines(gx, gy) > 0 {
+                    if !game.no_chord && !game.is_mine(gx, gy) && game.count_mines(gx, gy) > 0 {
                         game.pressed = Some((gx, gy, MouseButton::Right));
                     }
                 } else {
@@ -1166,6 +1270,53 @@ fn draw_ui(f: &mut Frame, game: &mut Game) {
             Style::default().fg(Color::Cyan),
         ),
     ];
+    if let Some(remaining) = game.remaining_safe() {
+        status_spans.push(Span::raw("  "));
+        status_spans.push(Span::styled(
+            " осталось: ",
+            Style::default().fg(Color::DarkGray),
+        ));
+        status_spans.push(Span::styled(
+            format!("{}", remaining),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(mines) = game.total_mines() {
+        status_spans.push(Span::raw("  "));
+        status_spans.push(Span::styled(" мин: ", Style::default().fg(Color::DarkGray)));
+        status_spans.push(Span::styled(
+            format!("{}", mines),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    }
+    status_spans.push(Span::raw("  "));
+    if game.time_limit > 0 {
+        let remaining = game.remaining_secs().unwrap_or(0);
+        let blink_on = game
+            .started_at
+            .map(|at| (at.elapsed().as_millis() / 250) % 2 == 0)
+            .unwrap_or(true);
+        let color = if remaining <= 15 && game.started_at.is_some() {
+            if blink_on {
+                Color::Red
+            } else {
+                Color::DarkGray
+            }
+        } else {
+            Color::Yellow
+        };
+        status_spans.push(Span::styled(
+            format!("⏱ {}", format_mmss(remaining)),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        status_spans.push(Span::styled(
+            format!("⏱ {}", format_mmss(game.elapsed_secs() as u64)),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
     if let Some((opened, total)) = game.peer_progress {
         let percent = opened.saturating_mul(100).checked_div(total).unwrap_or(0);
         status_spans.push(Span::raw("  "));
@@ -1180,23 +1331,6 @@ fn draw_ui(f: &mut Frame, game: &mut Game) {
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    if let Some(remaining) = game.remaining_secs() {
-        status_spans.push(Span::raw("  "));
-        status_spans.push(Span::styled(
-            " таймер: ",
-            Style::default().fg(Color::DarkGray),
-        ));
-        status_spans.push(Span::styled(
-            format!("{}с", remaining),
-            Style::default()
-                .fg(if remaining <= 10 {
-                    Color::Red
-                } else {
-                    Color::Yellow
-                })
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
     f.render_widget(Paragraph::new(Line::from(status_spans)), chunks[0]);
 
     let block = Block::bordered()
@@ -1208,10 +1342,14 @@ fn draw_ui(f: &mut Frame, game: &mut Game) {
     game.center_start_if_needed();
     f.render_widget(block, chunks[1]);
 
-    let chord_cells: HashSet<(i32, i32)> = if let Some((px, py, _)) = game.pressed {
-        if game.revealed.contains(&(px, py)) && !game.is_mine(px, py) {
-            let (_, _, closed) = game.chord_neighbors(px, py);
-            closed.into_iter().collect()
+    let chord_cells: HashSet<(i32, i32)> = if !game.no_chord {
+        if let Some((px, py, _)) = game.pressed {
+            if game.revealed.contains(&(px, py)) && !game.is_mine(px, py) {
+                let (_, _, closed) = game.chord_neighbors(px, py);
+                closed.into_iter().collect()
+            } else {
+                HashSet::new()
+            }
         } else {
             HashSet::new()
         }
@@ -1219,10 +1357,14 @@ fn draw_ui(f: &mut Frame, game: &mut Game) {
         HashSet::new()
     };
 
-    let chord_ok = if let Some((px, py, _)) = game.pressed {
-        if game.revealed.contains(&(px, py)) && !game.is_mine(px, py) {
-            let (mines, flags, _) = game.chord_neighbors(px, py);
-            Some(flags == mines)
+    let chord_ok = if !game.no_chord {
+        if let Some((px, py, _)) = game.pressed {
+            if game.revealed.contains(&(px, py)) && !game.is_mine(px, py) {
+                let (mines, flags, _) = game.chord_neighbors(px, py);
+                Some(flags == mines)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -1468,7 +1610,15 @@ fn render_game_over(f: &mut Frame, game: &mut Game, screen: Rect) {
         )));
     }
 
-    if let Some(note) = &game.net_note {
+    if let Some(note) = &game.result_note {
+        info.push(Line::from(Span::styled(
+            format!(" {}", note),
+            Style::default()
+                .fg(Color::Yellow)
+                .bg(POPUP_BG)
+                .add_modifier(Modifier::BOLD),
+        )));
+    } else if let Some(note) = &game.net_note {
         info.push(Line::from(Span::styled(
             format!(" {}", note),
             Style::default()
@@ -1555,14 +1705,12 @@ fn render_game_over(f: &mut Frame, game: &mut Game, screen: Rect) {
     }
 
     info.push(Line::from(""));
-    let controls = if game.net_note.is_some() {
-        if game.track_progress {
-            " [Tab] поле   [r] рестарт   [q] выход"
-        } else {
-            " [m] меню   [r] новый матч (хост)   [q] выход"
-        }
+    let controls = if game.track_progress {
+        " [Tab] поле  [r] заново  [m] меню  [q] выход"
+    } else if game.net_note.is_some() || game.result_note.is_some() {
+        " [m] меню   [r] новый матч (хост)   [q] выход"
     } else {
-        " [Tab] поле   [r] рестарт   [q] выход"
+        " [Tab] поле   [r] заново   [m] меню   [q] выход"
     };
     info.push(Line::from(Span::styled(controls, stat_style)));
 
@@ -1706,6 +1854,53 @@ impl HostOptions {
     }
 }
 
+const SINGLE_SIZES: [(u16, u16); 3] = [(9, 9), (16, 16), (30, 16)];
+const SINGLE_DENSITIES: [(u8, &str); 3] = [(12, "Лёгкая"), (15, "Обычная"), (20, "Сложная")];
+const SINGLE_TIMES: [u32; 3] = [0, 180, 300];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SingleMode {
+    Infinite,
+    Finite,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SingleOptions {
+    mode: SingleMode,
+    size_idx: usize,
+    density_idx: usize,
+    no_chord: bool,
+    no_flags: bool,
+    fog: bool,
+    time_idx: usize,
+}
+
+impl SingleOptions {
+    fn new() -> Self {
+        Self {
+            mode: SingleMode::Infinite,
+            size_idx: 1,
+            density_idx: 1,
+            no_chord: false,
+            no_flags: false,
+            fog: false,
+            time_idx: 0,
+        }
+    }
+
+    fn size(&self) -> (u16, u16) {
+        SINGLE_SIZES[self.size_idx.min(SINGLE_SIZES.len() - 1)]
+    }
+
+    fn density(&self) -> u8 {
+        SINGLE_DENSITIES[self.density_idx.min(SINGLE_DENSITIES.len() - 1)].0
+    }
+
+    fn time_limit(&self) -> u32 {
+        SINGLE_TIMES[self.time_idx.min(SINGLE_TIMES.len() - 1)]
+    }
+}
+
 struct NetState {
     role: Role,
     config: MatchConfig,
@@ -1749,6 +1944,8 @@ impl NetState {
 struct App {
     screen: Screen,
     menu_sel: usize,
+    single_opts: SingleOptions,
+    menu_hitboxes: Vec<(Rect, usize)>,
     host_opts: HostOptions,
     host_config: Option<MatchConfig>,
     listener: Option<TcpListener>,
@@ -1759,6 +1956,8 @@ struct App {
     game: Game,
     net: Option<NetState>,
     last_timer_tick: u64,
+    last_timer_redraw: Instant,
+    quit_requested: bool,
 }
 
 impl App {
@@ -1766,6 +1965,8 @@ impl App {
         Self {
             screen: Screen::Menu,
             menu_sel: 0,
+            single_opts: SingleOptions::new(),
+            menu_hitboxes: Vec::new(),
             host_opts: HostOptions::new(),
             host_config: None,
             listener: None,
@@ -1776,6 +1977,8 @@ impl App {
             game: Game::new(),
             net: None,
             last_timer_tick: 0,
+            last_timer_redraw: Instant::now(),
+            quit_requested: false,
         }
     }
 
@@ -1803,7 +2006,9 @@ impl App {
         self.close_connection();
         self.net = None;
         self.listener = None;
-        self.game = Game::new();
+        self.game = new_single_game(&self.single_opts);
+        self.last_timer_tick = 0;
+        self.last_timer_redraw = Instant::now();
         self.screen = Screen::Playing;
     }
 
@@ -1894,15 +2099,18 @@ impl App {
         }
 
         if self.screen == Screen::Playing {
-            if self.game.time_limit > 0 {
-                let elapsed = self
-                    .game
-                    .started_at
-                    .map(|t| t.elapsed().as_secs())
-                    .unwrap_or(0);
-                if elapsed != self.last_timer_tick {
-                    self.last_timer_tick = elapsed;
-                    dirty = true;
+            if !self.game.game_over && self.game.started_at.is_some() {
+                if self.game.time_limit > 0 {
+                    if self.last_timer_redraw.elapsed() >= Duration::from_millis(200) {
+                        self.last_timer_redraw = Instant::now();
+                        dirty = true;
+                    }
+                } else {
+                    let elapsed = self.game.elapsed_secs() as u64;
+                    if elapsed != self.last_timer_tick {
+                        self.last_timer_tick = elapsed;
+                        dirty = true;
+                    }
                 }
             }
             let mut send_cursor = None;
@@ -1928,13 +2136,19 @@ impl App {
                 }
                 net.conn.flush();
             }
-            let timeout_due = self.game.time_limit > 0
-                && !self.game.game_over
-                && self.net.as_ref().map(|n| !n.finished).unwrap_or(false)
-                && self.game.time_expired();
+            let timeout_due =
+                self.game.time_limit > 0 && !self.game.game_over && self.game.time_expired();
             if timeout_due {
-                self.handle_timeout();
-                dirty = true;
+                if self.net.is_some() {
+                    if self.net.as_ref().map(|n| !n.finished).unwrap_or(false) {
+                        self.handle_timeout();
+                    }
+                } else {
+                    self.game.finish_time_up();
+                }
+                if self.game.game_over {
+                    dirty = true;
+                }
             }
         }
         dirty
@@ -2127,6 +2341,29 @@ fn new_match_game(config: &MatchConfig) -> Game {
     let path = save_path();
     let progress = load_with_migration(&path, &legacy_save_paths());
     Game::with_match_config(config.seed, progress, path, config)
+}
+
+fn new_single_game(opts: &SingleOptions) -> Game {
+    let path = save_path();
+    let progress = load_with_migration(&path, &legacy_save_paths());
+    let mut game = Game::with_progress_at(random_seed(), progress, path);
+    let finite = if opts.mode == SingleMode::Finite {
+        let (w, h) = opts.size();
+        Some((w, h))
+    } else {
+        None
+    };
+    game.finite = finite;
+    game.generated = initial_generated(finite);
+    game.density = opts.density();
+    game.time_limit = opts.time_limit();
+    game.no_chord = opts.no_chord;
+    game.no_flags = opts.no_flags;
+    game.fog = opts.fog;
+    game.track_progress = true;
+    game.started_at = None;
+    game.needs_center = true;
+    game
 }
 
 fn join_host(addr_text: &str) -> Result<(NetConn, MatchConfig), String> {
@@ -2369,8 +2606,9 @@ fn handle_mouse_network(app: &mut App, me: MouseEvent) {
     match me.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             if let Some((gx, gy)) = cell {
+                game.last_click = Some((gx, gy));
                 if game.revealed.contains(&(gx, gy)) {
-                    if !game.is_mine(gx, gy) && game.count_mines(gx, gy) > 0 {
+                    if !game.no_chord && !game.is_mine(gx, gy) && game.count_mines(gx, gy) > 0 {
                         game.pressed = Some((gx, gy, MouseButton::Left));
                     }
                 } else {
@@ -2391,8 +2629,9 @@ fn handle_mouse_network(app: &mut App, me: MouseEvent) {
         }
         MouseEventKind::Down(MouseButton::Right) => {
             if let Some((gx, gy)) = cell {
+                game.last_click = Some((gx, gy));
                 if game.revealed.contains(&(gx, gy)) {
-                    if !game.is_mine(gx, gy) && game.count_mines(gx, gy) > 0 {
+                    if !game.no_chord && !game.is_mine(gx, gy) && game.count_mines(gx, gy) > 0 {
                         game.pressed = Some((gx, gy, MouseButton::Right));
                     }
                 } else {
@@ -2416,6 +2655,23 @@ fn handle_mouse_network(app: &mut App, me: MouseEvent) {
 }
 
 fn handle_app_mouse(app: &mut App, me: MouseEvent) {
+    if app.screen == Screen::Menu {
+        if me.kind == MouseEventKind::Down(MouseButton::Left) {
+            for &(rect, row) in &app.menu_hitboxes {
+                if me.column >= rect.x
+                    && me.column < rect.x.saturating_add(rect.width)
+                    && me.row >= rect.y
+                    && me.row < rect.y.saturating_add(rect.height)
+                {
+                    if activate_menu_row(app, row) {
+                        app.quit_requested = true;
+                    }
+                    break;
+                }
+            }
+        }
+        return;
+    }
     if app.screen != Screen::Playing {
         return;
     }
@@ -2426,8 +2682,84 @@ fn handle_app_mouse(app: &mut App, me: MouseEvent) {
     }
 }
 
+fn adjust_menu_setting(app: &mut App, delta: isize) {
+    if delta == 0 {
+        return;
+    }
+    let o = &mut app.single_opts;
+    match app.menu_sel {
+        0 => {
+            o.mode = if o.mode == SingleMode::Infinite {
+                SingleMode::Finite
+            } else {
+                SingleMode::Infinite
+            };
+        }
+        1 => {
+            o.size_idx =
+                (o.size_idx as isize + delta).rem_euclid(SINGLE_SIZES.len() as isize) as usize;
+        }
+        2 => {
+            o.density_idx = (o.density_idx as isize + delta)
+                .rem_euclid(SINGLE_DENSITIES.len() as isize) as usize;
+        }
+        3 => o.no_chord = !o.no_chord,
+        4 => o.no_flags = !o.no_flags,
+        5 => o.fog = !o.fog,
+        6 => {
+            o.time_idx =
+                (o.time_idx as isize + delta).rem_euclid(SINGLE_TIMES.len() as isize) as usize;
+        }
+        _ => {}
+    }
+}
+
+fn activate_menu_row(app: &mut App, row: usize) -> bool {
+    app.menu_sel = row;
+    match row {
+        0..=6 => {
+            adjust_menu_setting(app, 1);
+            false
+        }
+        7 => {
+            app.start_single();
+            false
+        }
+        8 => {
+            app.host_opts = HostOptions::new();
+            app.join_error = None;
+            app.screen = Screen::HostSetup;
+            false
+        }
+        9 => {
+            app.join_input.clear();
+            app.join_error = None;
+            app.screen = Screen::JoinInput;
+            false
+        }
+        10 => true,
+        _ => false,
+    }
+}
+
 fn handle_playing_key(app: &mut App, key: KeyEvent) -> bool {
     if app.net.is_none() {
+        let code = normalize_key_code(key.code);
+        match code {
+            KeyCode::Char('r') => {
+                app.game.save_progress();
+                app.game = new_single_game(&app.single_opts);
+                app.last_timer_tick = 0;
+                app.last_timer_redraw = Instant::now();
+                return false;
+            }
+            KeyCode::Char('m') => {
+                app.game.save_progress();
+                app.leave_to_menu();
+                return false;
+            }
+            _ => {}
+        }
         return handle_key(&mut app.game, key);
     }
     let finished = app.net.as_ref().map(|n| n.finished).unwrap_or(false);
@@ -2446,7 +2778,7 @@ fn handle_playing_key(app: &mut App, key: KeyEvent) -> bool {
             app.leave_to_menu();
             return false;
         }
-        KeyCode::Char('m') if finished => {
+        KeyCode::Char('m') => {
             app.leave_to_menu();
             return false;
         }
@@ -2475,7 +2807,7 @@ fn handle_app_key(app: &mut App, key: KeyEvent) -> bool {
 
     match app.screen {
         Screen::Menu => {
-            let items = 4usize;
+            let items = 11usize;
             match normalize_key_code(key.code) {
                 KeyCode::Esc | KeyCode::Char('q') => true,
                 KeyCode::Char('w') | KeyCode::Up => {
@@ -2486,22 +2818,17 @@ fn handle_app_key(app: &mut App, key: KeyEvent) -> bool {
                     app.menu_sel = (app.menu_sel + 1) % items;
                     false
                 }
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    match app.menu_sel {
-                        0 => app.start_single(),
-                        1 => {
-                            app.host_opts = HostOptions::new();
-                            app.join_error = None;
-                            app.screen = Screen::HostSetup;
-                        }
-                        2 => {
-                            app.join_input.clear();
-                            app.join_error = None;
-                            app.screen = Screen::JoinInput;
-                        }
-                        _ => return true,
-                    }
+                KeyCode::Char('a') | KeyCode::Left => {
+                    adjust_menu_setting(app, -1);
                     false
+                }
+                KeyCode::Char('d') | KeyCode::Right => {
+                    adjust_menu_setting(app, 1);
+                    false
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    let row = app.menu_sel;
+                    activate_menu_row(app, row)
                 }
                 _ => false,
             }
@@ -2606,41 +2933,116 @@ fn render_panel(f: &mut Frame, area: Rect, title: &str, lines: Vec<Line<'static>
     f.render_widget(para, area);
 }
 
-fn draw_menu(f: &mut Frame, app: &App) {
-    let area = centered_panel(f.area(), 62, 14);
-    let items = [
-        "Одиночная игра",
-        "Создать комнату (Host)",
-        "Подключиться (Join)",
-        "Выход",
+fn draw_menu(f: &mut Frame, app: &mut App) {
+    app.menu_hitboxes.clear();
+    let area = centered_panel(f.area(), 78, 22);
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    f.render_widget(Clear, area);
+    let bg_style = Style::default().bg(POPUP_BG);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" INFINITE MINESWEEPER ")
+        .title_alignment(Alignment::Center)
+        .border_style(Style::default().fg(Color::Cyan))
+        .style(bg_style);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let fill: Vec<Line> = (0..inner.height)
+        .map(|_| Line::from(Span::styled(" ".repeat(inner.width as usize), bg_style)))
+        .collect();
+    f.render_widget(Paragraph::new(Text::from(fill)), inner);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let o = app.single_opts;
+    let mode_label = if o.mode == SingleMode::Infinite {
+        "Бесконечный"
+    } else {
+        "Конечный"
+    };
+    let (w, h) = o.size();
+    let (density, density_name) = SINGLE_DENSITIES[o.density_idx.min(SINGLE_DENSITIES.len() - 1)];
+    let time_label = match o.time_idx {
+        0 => "Выкл",
+        1 => "3 мин",
+        _ => "5 мин",
+    };
+    let check = |on: bool| if on { "[x]" } else { "[ ]" };
+    let items = vec![
+        format!("Режим: {}", mode_label),
+        format!("Размер конечного поля: {}×{}", w, h),
+        format!("Плотность мин: {}% ({})", density, density_name),
+        format!("Без аккордов {}", check(o.no_chord)),
+        format!("Без флагов {}", check(o.no_flags)),
+        format!("Мягкий туман (R=7) {}", check(o.fog)),
+        format!("Ограничение времени на раунд: {}", time_label),
+        "[ Начать игру ]".to_string(),
+        "[ Создать комнату (LAN Host) ]".to_string(),
+        "[ Подключиться (LAN Join) ]".to_string(),
+        "[ Выход ]".to_string(),
     ];
-    let mut lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Бесконечный сапёр",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-    ];
-    for (i, item) in items.iter().enumerate() {
-        let style = if i == app.menu_sel {
+
+    let bottom = inner.y.saturating_add(inner.height);
+    let header_style = Style::default()
+        .fg(Color::Cyan)
+        .bg(POPUP_BG)
+        .add_modifier(Modifier::BOLD);
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "  Настройки одиночной игры и LAN",
+            header_style,
+        )))
+        .style(bg_style),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    let start_y = inner.y.saturating_add(2);
+    let items_limit = bottom.saturating_sub(2);
+    for (row, text) in items.iter().enumerate() {
+        let y = start_y.saturating_add(row as u16);
+        if y >= items_limit {
+            break;
+        }
+        let rect = Rect::new(inner.x, y, inner.width, 1);
+        app.menu_hitboxes.push((rect, row));
+        let selected = app.menu_sel == row;
+        let style = if selected {
             Style::default()
                 .fg(Color::Yellow)
+                .bg(POPUP_BG)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Gray)
+            Style::default().fg(Color::Gray).bg(POPUP_BG)
         };
-        let prefix = if i == app.menu_sel { "  > " } else { "    " };
-        lines.push(Line::from(Span::styled(format!("{prefix}{item}"), style)));
+        let prefix = if selected { "  > " } else { "    " };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(format!("{prefix}{text}"), style)))
+                .style(bg_style),
+            rect,
+        );
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  ↑/↓ или W/S: выбор | Enter: ОК | q: выход",
-        Style::default().fg(Color::DarkGray),
-    )));
-    render_panel(f, area, " INFINITE MINESWEEPER ", lines);
+    if inner.height >= 2 {
+        let hint_style = Style::default().fg(Color::DarkGray).bg(POPUP_BG);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "  ↑/↓ или W/S: пункт | ←/→, A/D, Enter/Space: изменить/старт | мышь: клик",
+                hint_style,
+            )))
+            .style(bg_style),
+            Rect::new(inner.x, bottom - 2, inner.width, 1),
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "  m во время игры: выход в меню | q: выход",
+                hint_style,
+            )))
+            .style(bg_style),
+            Rect::new(inner.x, bottom - 1, inner.width, 1),
+        );
+    }
 }
 
 fn draw_host_setup(f: &mut Frame, app: &App) {
@@ -2812,6 +3214,9 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                     Event::Resize(_, _) => {}
                     _ => {}
                 }
+                if app.quit_requested {
+                    return Ok(());
+                }
                 if !event::poll(Duration::ZERO)? {
                     break;
                 }
@@ -2893,6 +3298,15 @@ mod tests {
             },
             temp_save_path("game"),
         )
+    }
+
+    fn finite_test_game(seed: u64, width: u16, height: u16, density: u8) -> Game {
+        let mut g = Game::with_progress_at(seed, Progress::default(), temp_save_path("finite"));
+        g.finite = Some((width, height));
+        g.generated = initial_generated(Some((width, height)));
+        g.density = density;
+        g.track_progress = true;
+        g
     }
 
     #[test]
@@ -3581,6 +3995,224 @@ mod tests {
 
         let _ = fs::remove_file(host_path);
         let _ = fs::remove_file(client_path);
+    }
+
+    #[test]
+    fn modifiers_disable_chord_and_flags() {
+        let mut g = test_game(99, 0);
+        g.no_flags = true;
+        g.toggle_flag(0, 0);
+        assert!(g.flagged.is_empty());
+        g.no_flags = false;
+        g.toggle_flag(0, 0);
+        assert!(g.flagged.contains(&(0, 0)));
+        g.toggle_flag(0, 0);
+        assert!(g.flagged.is_empty());
+
+        let mut g = test_game(99, 0);
+        g.safe_zone = Some((1000, 1000));
+        let mut found = None;
+        'outer: for y in -100..100 {
+            for x in -100..100 {
+                if !g.is_mine(x, y) && g.count_mines(x, y) > 0 {
+                    let mut has_mine = false;
+                    let mut has_safe = false;
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            if g.is_mine(x + dx, y + dy) {
+                                has_mine = true;
+                            } else {
+                                has_safe = true;
+                            }
+                        }
+                    }
+                    if has_mine && has_safe {
+                        found = Some((x, y));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let (x, y) = found.expect("no chord cell");
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                g.generated.insert((x + dx, y + dy));
+            }
+        }
+        let neighbors: Vec<(i32, i32)> = (-1..=1)
+            .flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy)))
+            .filter(|&(nx, ny)| (nx, ny) != (x, y))
+            .collect();
+        let mine_neighbors: Vec<(i32, i32)> = neighbors
+            .iter()
+            .copied()
+            .filter(|&(nx, ny)| g.is_mine(nx, ny))
+            .collect();
+        let safe_neighbors: Vec<(i32, i32)> = neighbors
+            .iter()
+            .copied()
+            .filter(|&(nx, ny)| !g.is_mine(nx, ny))
+            .collect();
+        g.revealed.insert((x, y));
+        for &m in &mine_neighbors {
+            g.flagged.insert(m);
+        }
+        g.no_chord = true;
+        g.chord(x, y);
+        for &s in &safe_neighbors {
+            assert!(!g.revealed.contains(&s));
+        }
+        g.no_chord = false;
+        g.chord(x, y);
+        for &s in &safe_neighbors {
+            assert!(g.revealed.contains(&s));
+        }
+    }
+
+    #[test]
+    fn finite_win_requires_all_safe_cells_open() {
+        let mut g = finite_test_game(5, 9, 9, 15);
+        g.safe_zone = Some((0, 0));
+        let (x0, y0, x1, y1) = finite_bounds(g.finite).unwrap();
+        let safe_cells: Vec<(i32, i32)> = (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| !g.is_mine(x, y))
+            .collect();
+        assert!(safe_cells.len() > 1);
+        let last = *safe_cells.last().unwrap();
+        for &(x, y) in &safe_cells[..safe_cells.len() - 1] {
+            g.revealed.insert((x, y));
+        }
+        assert!(!g.is_complete());
+        assert!(!g.game_over);
+
+        let newly = g.reveal_collect(last.0, last.1);
+        assert!(newly.contains(&last));
+        assert!(g.is_complete());
+        assert!(g.game_over);
+        assert!(g.won);
+        assert!(g.result_note.as_deref().unwrap_or("").contains("Победа"));
+        let _ = fs::remove_file(&g.save_path);
+    }
+
+    #[test]
+    fn round_timer_starts_on_first_click_and_expires() {
+        let mut g = finite_test_game(1, 9, 9, 15);
+        g.time_limit = 180;
+        g.started_at = None;
+        assert!(!g.time_expired());
+        assert_eq!(g.remaining_secs(), Some(180));
+        assert_eq!(g.elapsed_secs(), 0.0);
+
+        g.reveal(0, 0);
+        assert!(g.started_at.is_some());
+        assert!(!g.time_expired());
+        g.started_at = Some(Instant::now() - Duration::from_secs(181));
+        assert!(g.time_expired());
+        assert_eq!(g.remaining_secs(), Some(0));
+        g.finish_time_up();
+        assert!(g.game_over);
+        assert!(g.time_up);
+        assert!(g
+            .result_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Время вышло"));
+        let _ = fs::remove_file(&g.save_path);
+
+        // Infinite mode: timeout is a Time Attack summary.
+        let mut inf = test_game(2, 0);
+        inf.time_limit = 180;
+        inf.reveal(0, 0);
+        inf.started_at = Some(Instant::now() - Duration::from_secs(181));
+        inf.finish_time_up();
+        assert!(inf.time_up);
+        assert!(inf
+            .result_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Time Attack"));
+        let _ = fs::remove_file(&inf.save_path);
+    }
+
+    #[test]
+    fn soft_fog_hides_only_far_open_numbers() {
+        let mut g = test_game(99, 0);
+        g.safe_zone = Some((1000, 1000));
+        let mut found = None;
+        for y in -100..100 {
+            for x in -100..100 {
+                if !g.is_mine(x, y) && g.count_mines(x, y) > 0 {
+                    found = Some((x, y));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let (x, y) = found.expect("no numbered cell");
+        g.generated.insert((x, y));
+        g.revealed.insert((x, y));
+        g.fog = true;
+
+        g.hover = Some((x + 8, y));
+        assert_eq!(get_cell_view(&g, x, y, false, None).0, Some("·"));
+        g.hover = Some((x + 7, y));
+        let near = get_cell_view(&g, x, y, false, None).0;
+        assert_ne!(near, Some("·"));
+        assert!(near.is_some());
+
+        // Falls back to the last click when the cursor is not over the board.
+        g.hover = None;
+        g.last_click = Some((x, y + 8));
+        assert_eq!(get_cell_view(&g, x, y, false, None).0, Some("·"));
+        g.last_click = Some((x, y + 7));
+        assert_ne!(get_cell_view(&g, x, y, false, None).0, Some("·"));
+    }
+
+    #[test]
+    fn density_controls_mine_frequency_and_best_rule() {
+        let mut counts = Vec::new();
+        for density in [12u8, 15, 20] {
+            let mut g = finite_test_game(12345, 40, 40, density);
+            g.safe_zone = Some((1000, 1000));
+            let mut mines = 0usize;
+            for y in 0..40 {
+                for x in 0..40 {
+                    if g.is_mine(x, y) {
+                        mines += 1;
+                    }
+                }
+            }
+            let expected = 1600 * density as usize / 100;
+            assert!(
+                (mines as i64 - expected as i64).abs() <= (expected as i64 / 4 + 5),
+                "density {} produced {} mines (expected ~{})",
+                density,
+                mines,
+                expected
+            );
+            counts.push(mines);
+        }
+        assert!(counts[0] < counts[1] && counts[1] < counts[2]);
+
+        // 12% infinite runs count toward total_opened but never raise best.
+        let mut low = test_game(7, 0);
+        low.density = 12;
+        low.reveal(0, 0);
+        assert!(low.total_opened > 0);
+        assert_eq!(low.best, 0);
+        let _ = fs::remove_file(&low.save_path);
+
+        let mut normal = test_game(7, 0);
+        normal.density = 15;
+        normal.reveal(0, 0);
+        assert_eq!(normal.best, normal.revealed.len());
+        let _ = fs::remove_file(&normal.save_path);
     }
 
     #[test]
