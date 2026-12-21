@@ -1,4 +1,7 @@
 // src/main.rs
+mod arts;
+
+use arts::CHARACTERS;
 use crossterm::{
     cursor::Show,
     event::{
@@ -13,16 +16,17 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame, Terminal,
 };
 use std::{
     collections::{HashSet, VecDeque},
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use unicode_width::UnicodeWidthStr;
 
 const BEST_FILE: &str = ".infinite-minesweeper-best";
 const DEFAULT_SCALE: u8 = 2;
@@ -30,26 +34,62 @@ const MIN_SCALE: u8 = 1;
 const MAX_SCALE: u8 = 4;
 const SCROLL_STEP: i32 = 3;
 const FAST_STEP: i32 = 5;
-const GAME_W: u16 = 96;
-const GAME_H: u16 = 38;
-const SPACES: &str = "        ";
+const POPUP_BG: Color = Color::Indexed(236);
 
+const BLANK: [&str; 7] = ["", " ", "  ", "   ", "    ", "     ", "      "];
+const SHADE: [&str; 7] = ["", "░", "░░", "░░░", "░░░░", "░░░░░", "░░░░░░"];
 const NUM_GLYPHS: [&str; 8] = ["1", "2", "3", "4", "5", "6", "7", "8"];
 
-fn cell_size(scale: u8) -> (u16, u16) {
-    let s = scale.clamp(MIN_SCALE, MAX_SCALE) as u16;
-    (2 * s, s)
+fn cell_size(level: u8) -> (u16, u16) {
+    match level.clamp(MIN_SCALE, MAX_SCALE) {
+        1 => (1, 1),
+        2 => (2, 1),
+        3 => (4, 2),
+        _ => (6, 3),
+    }
 }
 
-fn game_area(area: Rect) -> Rect {
-    let w = GAME_W.min(area.width);
-    let h = GAME_H.min(area.height);
-    Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    )
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Progress {
+    best: usize,
+    total_opened: usize,
+    selected: usize,
+}
+
+fn parse_progress(text: &str) -> Progress {
+    let nums: Vec<usize> = text
+        .split_whitespace()
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    match nums.as_slice() {
+        [] => Progress::default(),
+        [n] => Progress {
+            best: *n,
+            total_opened: *n,
+            selected: 0,
+        },
+        [best, total, ..] => Progress {
+            best: *best,
+            total_opened: *total,
+            selected: nums.get(2).copied().unwrap_or(0),
+        },
+    }
+}
+
+fn load_progress_from(path: &Path) -> Progress {
+    fs::read_to_string(path)
+        .map(|s| parse_progress(&s))
+        .unwrap_or_default()
+}
+
+fn save_progress_to(path: &Path, progress: &Progress) {
+    let _ = fs::write(
+        path,
+        format!(
+            "{} {} {}\n",
+            progress.best, progress.total_opened, progress.selected
+        ),
+    );
 }
 
 fn best_path() -> PathBuf {
@@ -58,17 +98,6 @@ fn best_path() -> PathBuf {
         .or_else(|| std::env::var("USERPROFILE").ok())
         .unwrap_or_else(|| ".".into());
     PathBuf::from(home).join(BEST_FILE)
-}
-
-fn load_best_from(path: &std::path::Path) -> usize {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
-}
-
-fn save_best_to(path: &std::path::Path, n: usize) {
-    let _ = fs::write(path, n.to_string());
 }
 
 fn splitmix64(mut z: u64) -> u64 {
@@ -87,13 +116,6 @@ fn random_seed() -> u64 {
     let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
     splitmix64(now ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
-
-const FOX: &str = r#"      /\___/\
-      (  • •  )  увы...
-      (  =^=  )  ты наступил
-        (  )    на мину.
-       _(  )_
-      (__| |__)"#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Drag {
@@ -129,17 +151,35 @@ struct Game {
     hover: Option<(i32, i32)>,
     pressed: Option<(i32, i32, MouseButton)>,
     best: usize,
+    total_opened: usize,
+    selected: usize,
+    new_unlock: Option<usize>,
+    was_unlocked: Vec<bool>,
+    art_scroll: usize,
+    art_max_scroll: usize,
     best_path: PathBuf,
 }
 
 impl Game {
     fn new() -> Self {
         let path = best_path();
-        let best = load_best_from(&path);
-        Self::with_seed_at(random_seed(), best, path)
+        let progress = load_progress_from(&path);
+        Self::with_progress_at(random_seed(), progress, path)
     }
 
-    fn with_seed_at(seed: u64, best: usize, best_path: PathBuf) -> Self {
+    fn with_progress_at(seed: u64, progress: Progress, best_path: PathBuf) -> Self {
+        let was_unlocked: Vec<bool> = (0..CHARACTERS.len())
+            .map(|i| arts::is_unlocked(i, progress.best, progress.total_opened))
+            .collect();
+        let selected = if progress.selected < CHARACTERS.len()
+            && arts::is_unlocked(progress.selected, progress.best, progress.total_opened)
+        {
+            progress.selected
+        } else {
+            (0..CHARACTERS.len())
+                .find(|&i| arts::is_unlocked(i, progress.best, progress.total_opened))
+                .unwrap_or(0)
+        };
         Self {
             seed,
             scale: DEFAULT_SCALE,
@@ -154,9 +194,27 @@ impl Game {
             board_inner: Rect::default(),
             hover: None,
             pressed: None,
-            best,
+            best: progress.best,
+            total_opened: progress.total_opened,
+            selected,
+            new_unlock: None,
+            was_unlocked,
+            art_scroll: 0,
+            art_max_scroll: 0,
             best_path,
         }
+    }
+
+    fn progress(&self) -> Progress {
+        Progress {
+            best: self.best,
+            total_opened: self.total_opened,
+            selected: self.selected,
+        }
+    }
+
+    fn save_progress(&self) {
+        save_progress_to(&self.best_path, &self.progress());
     }
 
     fn is_mine(&self, x: i32, y: i32) -> bool {
@@ -188,6 +246,46 @@ impl Game {
         }
     }
 
+    fn check_unlocks(&mut self) {
+        let len = CHARACTERS.len();
+        if self.was_unlocked.len() != len {
+            self.was_unlocked = vec![false; len];
+        }
+        for i in 0..len {
+            let now_unlocked = arts::is_unlocked(i, self.best, self.total_opened);
+            if now_unlocked && !self.was_unlocked[i] {
+                self.was_unlocked[i] = true;
+                self.new_unlock = Some(i);
+                self.selected = i;
+            }
+        }
+    }
+
+    fn finish_game_over(&mut self) {
+        self.game_over = true;
+        self.popup_visible = true;
+        self.pressed = None;
+        self.art_scroll = 0;
+        self.update_best();
+        if let Some(i) = self.new_unlock {
+            self.selected = i;
+        } else if !arts::is_unlocked(self.selected, self.best, self.total_opened) {
+            self.selected = (0..CHARACTERS.len())
+                .find(|&i| arts::is_unlocked(i, self.best, self.total_opened))
+                .unwrap_or(0);
+        }
+        self.save_progress();
+    }
+
+    fn select_character(&mut self, delta: isize) {
+        let len = CHARACTERS.len();
+        if len == 0 {
+            return;
+        }
+        self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
+        self.art_scroll = 0;
+    }
+
     fn reveal(&mut self, x: i32, y: i32) {
         if self.game_over || self.revealed.contains(&(x, y)) || self.flagged.contains(&(x, y)) {
             return;
@@ -197,14 +295,11 @@ impl Game {
         }
         if self.is_mine(x, y) {
             self.exploded = Some((x, y));
-            self.game_over = true;
-            self.popup_visible = true;
-            self.pressed = None;
-            self.update_best();
-            save_best_to(&self.best_path, self.best);
+            self.finish_game_over();
             return;
         }
 
+        let before = self.revealed.len();
         let mut queue = VecDeque::new();
         if self.revealed.insert((x, y)) {
             queue.push_back((x, y));
@@ -226,7 +321,10 @@ impl Game {
                 }
             }
         }
+        let newly = self.revealed.len().saturating_sub(before);
+        self.total_opened = self.total_opened.saturating_add(newly);
         self.update_best();
+        self.check_unlocks();
     }
 
     fn toggle_flag(&mut self, x: i32, y: i32) {
@@ -414,27 +512,15 @@ fn get_cell_view(
     y: i32,
     is_hover: bool,
     chord_hint: Option<bool>,
-) -> (Option<&'static str>, Style) {
+) -> (Option<&'static str>, char, Style) {
     let parity = (x as i64 + y as i64).rem_euclid(2) == 1;
     let is_revealed = game.revealed.contains(&(x, y));
     let is_flagged = game.flagged.contains(&(x, y));
     let is_mine = game.is_mine(x, y);
 
-    let bg = if is_revealed {
-        if parity {
-            Color::Indexed(235)
-        } else {
-            Color::Indexed(234)
-        }
-    } else if parity {
-        Color::Indexed(240)
-    } else {
-        Color::Indexed(238)
-    };
-
-    let mut style = Style::default().bg(bg);
+    let mut style = Style::default();
     if is_hover {
-        style = style.bg(Color::Indexed(244));
+        style = style.bg(Color::Indexed(237));
     }
     if let Some(ok) = chord_hint {
         style = style.bg(if ok {
@@ -447,6 +533,7 @@ fn get_cell_view(
     if game.exploded == Some((x, y)) {
         return (
             Some("●"),
+            ' ',
             Style::default()
                 .fg(Color::White)
                 .bg(Color::Red)
@@ -456,21 +543,30 @@ fn get_cell_view(
 
     if is_flagged && !is_revealed {
         if game.game_over && !is_mine {
-            return (Some("✕"), style.fg(Color::Red).add_modifier(Modifier::BOLD));
+            return (
+                Some("✕"),
+                ' ',
+                style.fg(Color::Red).add_modifier(Modifier::BOLD),
+            );
         }
         return (
             Some("⚑"),
+            ' ',
             style.fg(Color::Yellow).add_modifier(Modifier::BOLD),
         );
     }
 
     if is_revealed {
         if is_mine {
-            return (Some("●"), style.fg(Color::Red).add_modifier(Modifier::BOLD));
+            return (
+                Some("●"),
+                ' ',
+                style.fg(Color::Red).add_modifier(Modifier::BOLD),
+            );
         }
         let mines = game.count_mines(x, y);
         if mines == 0 {
-            return (None, style);
+            return (None, ' ', style);
         }
         let color = match mines {
             1 => Color::Blue,
@@ -483,14 +579,27 @@ fn get_cell_view(
             _ => Color::Gray,
         };
         let glyph = NUM_GLYPHS[(mines.clamp(1, 8) - 1) as usize];
-        return (Some(glyph), style.fg(color).add_modifier(Modifier::BOLD));
+        return (
+            Some(glyph),
+            ' ',
+            style.fg(color).add_modifier(Modifier::BOLD),
+        );
     }
 
     if game.game_over && is_mine {
-        return (Some("●"), style.fg(Color::Red).add_modifier(Modifier::BOLD));
+        return (
+            Some("●"),
+            ' ',
+            style.fg(Color::Red).add_modifier(Modifier::BOLD),
+        );
     }
 
-    (None, style)
+    let fg = if parity {
+        Color::Indexed(241)
+    } else {
+        Color::Indexed(238)
+    };
+    (None, '░', style.fg(fg))
 }
 
 fn cell_at(game: &Game, column: u16, row: u16) -> Option<(i32, i32)> {
@@ -498,12 +607,7 @@ fn cell_at(game: &Game, column: u16, row: u16) -> Option<(i32, i32)> {
     let inner = game.board_inner;
     let ix = column as i32 - inner.x as i32;
     let iy = row as i32 - inner.y as i32;
-    if ix < 0 || iy < 0 {
-        return None;
-    }
-    let usable_w = (inner.width / cell_w) * cell_w;
-    let usable_h = (inner.height / cell_h) * cell_h;
-    if ix >= usable_w as i32 || iy >= usable_h as i32 {
+    if ix < 0 || iy < 0 || ix >= inner.width as i32 || iy >= inner.height as i32 {
         return None;
     }
     let gx = game.camera.0.wrapping_add(ix / cell_w as i32);
@@ -524,7 +628,7 @@ fn handle_key(game: &mut Game, key: KeyEvent) -> bool {
         KeyCode::Char('c') if ctrl => true,
         KeyCode::Char('q') | KeyCode::Esc => true,
         KeyCode::Char('r') => {
-            save_best_to(&game.best_path, game.best);
+            game.save_progress();
             *game = Game::new();
             false
         }
@@ -538,6 +642,26 @@ fn handle_key(game: &mut Game, key: KeyEvent) -> bool {
         }
         KeyCode::Tab | KeyCode::Char(' ') if game.game_over => {
             game.popup_visible = !game.popup_visible;
+            false
+        }
+        KeyCode::Char('a') | KeyCode::Left if game.game_over && game.popup_visible => {
+            game.select_character(-1);
+            false
+        }
+        KeyCode::Char('d') | KeyCode::Right if game.game_over && game.popup_visible => {
+            game.select_character(1);
+            false
+        }
+        KeyCode::Char('w') | KeyCode::Up
+            if game.game_over && game.popup_visible && game.art_max_scroll > 0 =>
+        {
+            game.art_scroll = game.art_scroll.saturating_sub(1);
+            false
+        }
+        KeyCode::Char('s') | KeyCode::Down
+            if game.game_over && game.popup_visible && game.art_max_scroll > 0 =>
+        {
+            game.art_scroll = (game.art_scroll + 1).min(game.art_max_scroll);
             false
         }
         KeyCode::Char('w') | KeyCode::Up => {
@@ -582,7 +706,9 @@ fn handle_mouse(game: &mut Game, me: MouseEvent) {
 
     match me.kind {
         MouseEventKind::ScrollUp => {
-            if me.modifiers.contains(KeyModifiers::SHIFT) {
+            if me.modifiers.contains(KeyModifiers::CONTROL) {
+                game.zoom_in();
+            } else if me.modifiers.contains(KeyModifiers::SHIFT) {
                 game.camera.0 = game.camera.0.wrapping_sub(SCROLL_STEP);
             } else {
                 game.camera.1 = game.camera.1.wrapping_sub(SCROLL_STEP);
@@ -591,7 +717,9 @@ fn handle_mouse(game: &mut Game, me: MouseEvent) {
             return;
         }
         MouseEventKind::ScrollDown => {
-            if me.modifiers.contains(KeyModifiers::SHIFT) {
+            if me.modifiers.contains(KeyModifiers::CONTROL) {
+                game.zoom_out();
+            } else if me.modifiers.contains(KeyModifiers::SHIFT) {
                 game.camera.0 = game.camera.0.wrapping_add(SCROLL_STEP);
             } else {
                 game.camera.1 = game.camera.1.wrapping_add(SCROLL_STEP);
@@ -665,7 +793,7 @@ fn handle_mouse(game: &mut Game, me: MouseEvent) {
 }
 
 fn draw_ui(f: &mut Frame, game: &mut Game) {
-    let area = game_area(f.area());
+    let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -694,6 +822,12 @@ fn draw_ui(f: &mut Frame, game: &mut Game) {
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(" всего: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{}", game.total_opened),
+            Style::default().fg(Color::Cyan),
         ),
         Span::raw("  "),
         Span::styled(" камера: ", Style::default().fg(Color::DarkGray)),
@@ -735,112 +869,322 @@ fn draw_ui(f: &mut Frame, game: &mut Game) {
     };
 
     let (cell_w, cell_h) = cell_size(game.scale);
-    let cols = inner.width / cell_w;
-    let rows = inner.height / cell_h;
     let glyph_row = if cell_h <= 2 { 0 } else { cell_h / 2 };
     let left_pad = (cell_w as usize - 1) / 2;
-    let right_pad = cell_w as usize - 1 - left_pad;
 
-    let mut lines = Vec::with_capacity((rows * cell_h) as usize);
-    for cy in 0..rows {
-        let gy = game.camera.1.wrapping_add(cy as i32);
-        let mut views = Vec::with_capacity(cols as usize);
-        for cx in 0..cols {
-            let gx = game.camera.0.wrapping_add(cx as i32);
+    let mut lines = Vec::with_capacity(inner.height as usize);
+    for sy in 0..inner.height {
+        let cy = (sy / cell_h) as i32;
+        let sub_y = sy % cell_h;
+        let gy = game.camera.1.wrapping_add(cy);
+        let mut spans = Vec::new();
+        let mut sx = 0u16;
+        while sx < inner.width {
+            let col_in_cell = sx % cell_w;
+            let seg_w = (cell_w - col_in_cell).min(inner.width - sx);
+            let cx = (sx / cell_w) as i32;
+            let gx = game.camera.0.wrapping_add(cx);
             let is_hover = game.hover == Some((gx, gy));
             let hint = if chord_cells.contains(&(gx, gy)) {
                 chord_ok
             } else {
                 None
             };
-            views.push(get_cell_view(game, gx, gy, is_hover, hint));
-        }
+            let (glyph, fill, style) = get_cell_view(game, gx, gy, is_hover, hint);
 
-        for sy in 0..cell_h {
-            let mut spans = Vec::with_capacity(cols as usize);
-            for &(glyph, style) in &views {
-                let glyph = if sy == glyph_row { glyph } else { None };
-                match glyph {
-                    Some(g) => {
-                        if left_pad > 0 {
-                            spans.push(Span::styled(&SPACES[..left_pad], style));
+            let glyph_pos = left_pad as u16;
+            let mut rendered_glyph = false;
+            if sub_y == glyph_row && col_in_cell == 0 {
+                if let Some(g) = glyph {
+                    if glyph_pos < seg_w {
+                        let before = glyph_pos as usize;
+                        if before > 0 {
+                            spans.push(Span::styled(BLANK[before], style));
                         }
                         spans.push(Span::styled(g, style));
-                        if right_pad > 0 {
-                            spans.push(Span::styled(&SPACES[..right_pad], style));
+                        let after = seg_w as usize - before - 1;
+                        if after > 0 {
+                            spans.push(Span::styled(BLANK[after], style));
                         }
+                        rendered_glyph = true;
                     }
-                    None => spans.push(Span::styled(&SPACES[..cell_w as usize], style)),
                 }
             }
-            lines.push(Line::from(spans));
+            if !rendered_glyph {
+                let fill_str = if fill == '░' {
+                    SHADE[seg_w as usize]
+                } else {
+                    BLANK[seg_w as usize]
+                };
+                spans.push(Span::styled(fill_str, style));
+            }
+            sx += seg_w;
         }
+        lines.push(Line::from(spans));
     }
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
-
-    if game.game_over && game.popup_visible {
-        let w = 40.min(inner.width);
-        let h = 14.min(inner.height);
-        if w > 0 && h > 0 {
-            let cx = inner.x + (inner.width - w) / 2;
-            let cy = inner.y + (inner.height - h) / 2;
-            let popup_area = Rect::new(cx, cy, w, h);
-
-            f.render_widget(Clear, popup_area);
-
-            let bg_style = Style::default().bg(Color::Indexed(236));
-            let border = Block::default()
-                .borders(Borders::ALL)
-                .title(" GAME OVER ")
-                .title_alignment(Alignment::Center)
-                .border_style(Style::default().fg(Color::Red))
-                .style(bg_style);
-
-            let fox_lines: Vec<Line> = FOX
-                .lines()
-                .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(Color::Red))))
-                .collect();
-
-            let mut popup_lines = vec![Line::from("")];
-            popup_lines.extend(fox_lines);
-            popup_lines.push(Line::from(""));
-            popup_lines.push(Line::from(vec![
-                Span::styled("  открыто: ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!("{}", game.revealed.len()),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-            popup_lines.push(Line::from(vec![
-                Span::styled("  рекорд:  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!("{}", game.best),
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-            popup_lines.push(Line::from(""));
-            popup_lines.push(Line::from(Span::styled(
-                "  [r] рестарт   [q] выход",
-                Style::default().fg(Color::DarkGray),
-            )));
-
-            let popup_text = Paragraph::new(Text::from(popup_lines))
-                .alignment(Alignment::Left)
-                .style(bg_style)
-                .block(border);
-            f.render_widget(popup_text, popup_area);
-        }
-    }
 
     let help = Paragraph::new(
         " WASD: камера | ЛКМ: открыть/аккорд | ПКМ: флаг | СКМ: drag | +/-: зум | r: рестарт | q: выход ",
     )
     .style(Style::default().fg(Color::DarkGray));
     f.render_widget(help, chunks[2]);
+
+    if game.game_over && game.popup_visible {
+        render_game_over(f, game, area);
+    }
+}
+
+fn render_game_over(f: &mut Frame, game: &mut Game, screen: Rect) {
+    if screen.width == 0 || screen.height == 0 {
+        return;
+    }
+    let popup_w = screen.width.saturating_sub(2).clamp(1, 100);
+    let popup_h = screen.height.saturating_sub(2).clamp(1, 34);
+
+    if popup_w < 24 || popup_h < 8 {
+        let tiny = Rect::new(screen.x, screen.y, screen.width, screen.height);
+        f.render_widget(Clear, tiny);
+        let bg_style = Style::default().bg(POPUP_BG);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(" GAME OVER ")
+            .border_style(Style::default().fg(Color::Red))
+            .style(bg_style);
+        let inner = block.inner(tiny);
+        f.render_widget(block, tiny);
+        let text = format!(
+            "открыто: {}\nрекорд: {}\nвсего: {}\n[r] рестарт\n[q] выход",
+            game.revealed.len(),
+            game.best,
+            game.total_opened
+        );
+        f.render_widget(Paragraph::new(text).style(bg_style), inner);
+        return;
+    }
+
+    let x = screen.x + (screen.width - popup_w) / 2;
+    let y = screen.y + (screen.height - popup_h) / 2;
+    let popup_area = Rect::new(x, y, popup_w, popup_h);
+
+    f.render_widget(Clear, popup_area);
+    let bg_style = Style::default().bg(POPUP_BG);
+    let border = Block::default()
+        .borders(Borders::ALL)
+        .title(" GAME OVER ")
+        .title_alignment(Alignment::Center)
+        .border_style(Style::default().fg(Color::Red))
+        .style(bg_style);
+    let inner = border.inner(popup_area);
+    f.render_widget(border, popup_area);
+
+    let bg_fill: Vec<Line> = (0..inner.height)
+        .map(|_| Line::from(Span::styled(" ".repeat(inner.width as usize), bg_style)))
+        .collect();
+    f.render_widget(Paragraph::new(Text::from(bg_fill)), inner);
+
+    if inner.width == 0 || inner.height == 0 || CHARACTERS.is_empty() {
+        return;
+    }
+
+    let idx = game.selected.min(CHARACTERS.len() - 1);
+    let ch = &CHARACTERS[idx];
+    let unlocked = arts::is_unlocked(idx, game.best, game.total_opened);
+    let is_new = game.new_unlock == Some(idx);
+
+    let fox_lines: Vec<String> = arts::FOX.lines().map(|l| l.to_string()).collect();
+
+    let selected_lines: Vec<String> = if unlocked {
+        ch.art.lines().map(|l| l.to_string()).collect()
+    } else {
+        vec![
+            String::new(),
+            "   ???   ".to_string(),
+            String::new(),
+            " заблокировано ".to_string(),
+            format!(" {} ", arts::unlock_label(ch.unlock)),
+        ]
+    };
+    let selected_w = selected_lines.iter().map(|l| l.width()).max().unwrap_or(0);
+
+    let gap: u16 = 2;
+    let min_right: u16 = 26;
+    let max_art_w = inner.width.saturating_sub(min_right + gap);
+    let selected_too_wide = (selected_w as u16) > max_art_w;
+    let compact = inner.width < 58 || inner.height < 8 || selected_too_wide;
+
+    let (display_lines, compact_active) = if compact {
+        (fox_lines, true)
+    } else {
+        (selected_lines, false)
+    };
+    let display_w = display_lines.iter().map(|l| l.width()).max().unwrap_or(0);
+
+    let max_scroll = display_lines.len().saturating_sub(inner.height as usize);
+    game.art_max_scroll = max_scroll;
+    if game.art_scroll > max_scroll {
+        game.art_scroll = max_scroll;
+    }
+
+    let show_art = inner.width >= 56;
+    let art_w_alloc = if show_art {
+        (display_w as u16)
+            .min(inner.width.saturating_sub(min_right + gap))
+            .min(inner.width)
+    } else {
+        0
+    };
+
+    let right_area = if show_art && art_w_alloc > 0 {
+        let art_area = Rect::new(inner.x, inner.y, art_w_alloc, inner.height);
+        let right_w = inner.width.saturating_sub(art_w_alloc + gap);
+        let right_area = Rect::new(inner.x + art_w_alloc + gap, inner.y, right_w, inner.height);
+
+        let art_fg = if unlocked {
+            Color::Indexed(252)
+        } else {
+            Color::Indexed(244)
+        };
+        let art_lines: Vec<Line> = display_lines
+            .iter()
+            .skip(game.art_scroll)
+            .take(inner.height as usize)
+            .map(|l| {
+                Line::from(Span::styled(
+                    l.clone(),
+                    Style::default().fg(art_fg).bg(POPUP_BG),
+                ))
+            })
+            .collect();
+        let art_para = Paragraph::new(Text::from(art_lines)).style(bg_style);
+        f.render_widget(art_para, art_area);
+        right_area
+    } else {
+        inner
+    };
+
+    let mut info: Vec<Line> = Vec::new();
+    let name_style = Style::default()
+        .fg(Color::Cyan)
+        .bg(POPUP_BG)
+        .add_modifier(Modifier::BOLD);
+    if unlocked {
+        info.push(Line::from(Span::styled(
+            format!(" {}", ch.name),
+            name_style,
+        )));
+    } else {
+        info.push(Line::from(Span::styled(" ???", name_style.fg(Color::Gray))));
+    }
+
+    if is_new {
+        info.push(Line::from(Span::styled(
+            " ★ Новый персонаж открыт!",
+            Style::default()
+                .fg(Color::Yellow)
+                .bg(POPUP_BG)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    if unlocked {
+        info.push(Line::from(Span::styled(
+            format!(" «{}»", ch.quote),
+            Style::default().fg(Color::White).bg(POPUP_BG),
+        )));
+    } else {
+        info.push(Line::from(Span::styled(
+            format!(" условие: {}", arts::unlock_label(ch.unlock)),
+            Style::default().fg(Color::DarkGray).bg(POPUP_BG),
+        )));
+    }
+
+    let stat_style = Style::default().fg(Color::DarkGray).bg(POPUP_BG);
+    info.push(Line::from(Span::styled(
+        format!(
+            " персонажи: {}/{}",
+            arts::unlocked_count(game.best, game.total_opened),
+            CHARACTERS.len()
+        ),
+        stat_style,
+    )));
+
+    info.push(Line::from(""));
+
+    let val_style = Style::default()
+        .fg(Color::White)
+        .bg(POPUP_BG)
+        .add_modifier(Modifier::BOLD);
+    info.push(Line::from(vec![
+        Span::styled(" открыто: ", stat_style),
+        Span::styled(format!("{}", game.revealed.len()), val_style),
+    ]));
+    info.push(Line::from(vec![
+        Span::styled(" рекорд:  ", stat_style),
+        Span::styled(
+            format!("{}", game.best),
+            Style::default()
+                .fg(Color::Green)
+                .bg(POPUP_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    info.push(Line::from(vec![
+        Span::styled(" всего:   ", stat_style),
+        Span::styled(
+            format!("{}", game.total_opened),
+            Style::default()
+                .fg(Color::Cyan)
+                .bg(POPUP_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    info.push(Line::from(""));
+
+    if let Some((_, unlock, _)) = arts::next_locked(game.best, game.total_opened) {
+        info.push(Line::from(Span::styled(
+            format!(" след.: ??? ({})", arts::unlock_label(unlock)),
+            stat_style,
+        )));
+    } else {
+        info.push(Line::from(Span::styled(
+            " все персонажи открыты!",
+            Style::default()
+                .fg(Color::Green)
+                .bg(POPUP_BG)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    info.push(Line::from(vec![
+        Span::styled(
+            format!(" [ {} / {} ] ", idx + 1, CHARACTERS.len()),
+            Style::default()
+                .fg(Color::Yellow)
+                .bg(POPUP_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("←/→ или A/D: листать", stat_style),
+    ]));
+
+    if game.art_max_scroll > 0 {
+        info.push(Line::from(Span::styled(" ↑/↓: прокрутка арта", stat_style)));
+    }
+    if compact_active && idx != 0 {
+        info.push(Line::from(Span::styled(" компактный арт: FOX", stat_style)));
+    }
+
+    info.push(Line::from(""));
+    info.push(Line::from(Span::styled(
+        " [Tab] поле   [r] рестарт   [q] выход",
+        stat_style,
+    )));
+
+    let right_para = Paragraph::new(Text::from(info))
+        .style(bg_style)
+        .wrap(Wrap { trim: false });
+    f.render_widget(right_para, right_area);
 }
 
 fn run_app(
@@ -903,13 +1247,14 @@ fn main() -> io::Result<()> {
     let mut terminal = Terminal::new(backend)?;
     let mut game = Game::new();
     let result = run_app(&mut terminal, &mut game);
-    save_best_to(&game.best_path, game.best);
+    game.save_progress();
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arts::Unlock;
 
     fn temp_best_path(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -925,7 +1270,15 @@ mod tests {
     }
 
     fn test_game(seed: u64, best: usize) -> Game {
-        Game::with_seed_at(seed, best, temp_best_path("game"))
+        Game::with_progress_at(
+            seed,
+            Progress {
+                best,
+                total_opened: 0,
+                selected: 0,
+            },
+            temp_best_path("game"),
+        )
     }
 
     fn find_zero_cell(game: &Game) -> (i32, i32) {
@@ -937,6 +1290,24 @@ mod tests {
             }
         }
         panic!("no zero cell found");
+    }
+
+    #[test]
+    fn character_list_is_valid() {
+        assert_eq!(CHARACTERS[0].name, "Лис");
+        assert_eq!(CHARACTERS[0].unlock, Unlock::Best(0));
+        assert_eq!(CHARACTERS[0].art, arts::FOX);
+        assert!(CHARACTERS.len() >= 6);
+        for ch in CHARACTERS {
+            assert!(!ch.name.trim().is_empty());
+            assert!(!ch.quote.trim().is_empty());
+            assert!(!ch.art.trim().is_empty(), "{} art is empty", ch.name);
+            let lines: Vec<&str> = ch.art.lines().collect();
+            assert!(lines.len() <= 28, "{} art is too tall", ch.name);
+            for line in lines {
+                assert!(line.width() <= 55, "{} art line is too wide", ch.name);
+            }
+        }
     }
 
     #[test]
@@ -1105,20 +1476,44 @@ mod tests {
     }
 
     #[test]
-    fn best_file_roundtrip() {
-        let path = temp_best_path("roundtrip");
-        assert_eq!(load_best_from(&path), 0);
-        save_best_to(&path, 17);
-        assert_eq!(load_best_from(&path), 17);
-        save_best_to(&path, 42);
-        assert_eq!(load_best_from(&path), 42);
+    fn progress_file_roundtrip_and_legacy_format() {
+        let path = temp_best_path("progress");
+
+        let progress = Progress {
+            best: 12,
+            total_opened: 345,
+            selected: 3,
+        };
+        save_progress_to(&path, &progress);
+        assert_eq!(load_progress_from(&path), progress);
+
+        // Old one-number format: best = n, total_opened = n, selected = 0.
+        fs::write(&path, "42\n").unwrap();
+        let legacy = load_progress_from(&path);
+        assert_eq!(
+            legacy,
+            Progress {
+                best: 42,
+                total_opened: 42,
+                selected: 0
+            }
+        );
+
         let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn best_ignores_exploded_mine() {
         let path = temp_best_path("best");
-        let mut g = Game::with_seed_at(2024, 0, path.clone());
+        let mut g = Game::with_progress_at(
+            2024,
+            Progress {
+                best: 0,
+                total_opened: 0,
+                selected: 0,
+            },
+            path.clone(),
+        );
         g.safe_zone = Some((500, 500));
 
         let mut safe_cell = None;
@@ -1135,6 +1530,7 @@ mod tests {
         let opened = g.revealed.len();
         assert!(opened >= 1);
         assert_eq!(g.best, opened);
+        assert_eq!(g.total_opened, opened);
 
         let mut mine = None;
         'find_mine: for y in -200..200 {
@@ -1154,9 +1550,50 @@ mod tests {
         assert!(!g.revealed.contains(&(mx, my)));
         assert_eq!(g.revealed.len(), opened);
         assert_eq!(g.best, opened);
+        assert_eq!(g.total_opened, opened);
         assert_eq!(g.best, g.revealed.len());
-        assert_eq!(load_best_from(&path), opened);
+        let saved = load_progress_from(&path);
+        assert_eq!(saved.best, opened);
+        assert_eq!(saved.total_opened, opened);
+        assert_eq!(saved.selected, g.selected);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unlocks_by_best_and_total_thresholds() {
+        assert_eq!(CHARACTERS[0].unlock, Unlock::Best(0));
+        assert!(arts::is_unlocked(0, 0, 0));
+
+        assert!(!arts::is_unlocked(1, 49, 10_000));
+        assert!(arts::is_unlocked(1, 50, 0));
+        assert!(arts::is_unlocked(2, 150, 0));
+        assert!(arts::is_unlocked(3, 300, 0));
+        assert!(arts::is_unlocked(5, 600, 0));
+
+        assert!(!arts::is_unlocked(4, 10_000, 499));
+        assert!(arts::is_unlocked(4, 0, 500));
+        assert!(arts::is_unlocked(6, 0, 1500));
+        assert!(arts::is_unlocked(7, 0, 3000));
+
+        assert_eq!(arts::unlocked_count(300, 500), 5);
+        assert_eq!(
+            arts::next_locked(0, 0).map(|(_, u, _)| u),
+            Some(Unlock::Best(50))
+        );
+
+        let mut by_best = test_game(1, 0);
+        by_best.best = 300;
+        by_best.total_opened = 0;
+        by_best.check_unlocks();
+        assert_eq!(by_best.new_unlock, Some(3));
+        assert_eq!(by_best.selected, 3);
+
+        let mut by_total = test_game(2, 0);
+        by_total.best = 0;
+        by_total.total_opened = 500;
+        by_total.check_unlocks();
+        assert_eq!(by_total.new_unlock, Some(4));
+        assert_eq!(by_total.selected, 4);
     }
 
     #[test]
@@ -1166,7 +1603,7 @@ mod tests {
             let mut g = test_game(1, 0);
             g.scale = scale;
             g.camera = (3, -2);
-            let inner = Rect::new(10, 5, cell_w * 4 - 1, cell_h * 3 - 1);
+            let inner = Rect::new(10, 5, cell_w * 3, cell_h * 2);
             g.board_inner = inner;
 
             assert_eq!(cell_at(&g, inner.x, inner.y), Some((3, -2)));
@@ -1174,12 +1611,19 @@ mod tests {
             let row1_y = inner.y + cell_h + (cell_h - 1);
             assert_eq!(cell_at(&g, col2_x, row1_y), Some((5, -1)));
 
-            // Partial trailing cells on the right/bottom are rejected.
-            assert_eq!(cell_at(&g, inner.x + cell_w * 3, inner.y), None);
-            assert_eq!(cell_at(&g, inner.x, inner.y + cell_h * 2), None);
+            // Partial trailing cells are still part of the last cell.
+            let partial = Rect::new(10, 5, cell_w * 3 + 1, cell_h * 2);
+            g.board_inner = partial;
+            assert_eq!(
+                cell_at(&g, partial.x + partial.width - 1, partial.y),
+                Some((3 + 3, -2))
+            );
+
             // Outside the board inner area is rejected.
-            assert_eq!(cell_at(&g, inner.x - 1, inner.y), None);
-            assert_eq!(cell_at(&g, inner.x, inner.y - 1), None);
+            assert_eq!(cell_at(&g, partial.x - 1, partial.y), None);
+            assert_eq!(cell_at(&g, partial.x, partial.y - 1), None);
+            assert_eq!(cell_at(&g, partial.x + partial.width, partial.y), None);
+            assert_eq!(cell_at(&g, partial.x, partial.y + partial.height), None);
         }
     }
 
@@ -1226,11 +1670,9 @@ mod tests {
             g.camera = (0, 0);
             g.dragging = Some(Drag::new(100, 50));
 
-            // Less than one cell: camera must not move yet.
             g.apply_drag(100 + cell_w / 2, 50 + cell_h / 2);
             assert_eq!(g.camera, (0, 0), "scale {}", scale);
 
-            // Finish the first cell in several small mouse events.
             for step in 1..=(cell_w - cell_w / 2) {
                 g.apply_drag(100 + cell_w / 2 + step, 50 + cell_h / 2);
             }
@@ -1239,7 +1681,6 @@ mod tests {
             }
             assert_eq!(g.camera, (-1, -1), "scale {}", scale);
 
-            // One more full cell moves the camera by exactly one cell.
             g.apply_drag(100 + cell_w * 2, 50 + cell_h * 2);
             assert_eq!(g.camera, (-2, -2), "scale {}", scale);
 
