@@ -164,11 +164,7 @@ struct Game {
 
 fn starting_generated() -> HashSet<(i32, i32)> {
     let mut generated = HashSet::new();
-    for y in -3..=3 {
-        for x in -3..=3 {
-            generated.insert((x, y));
-        }
-    }
+    generated.insert((0, 0));
     generated
 }
 
@@ -1329,17 +1325,6 @@ mod tests {
         )
     }
 
-    fn find_zero_cell(game: &Game) -> (i32, i32) {
-        let mut cells: Vec<(i32, i32)> = game.generated.iter().copied().collect();
-        cells.sort_unstable();
-        for (x, y) in cells {
-            if !game.is_mine(x, y) && game.count_mines(x, y) == 0 {
-                return (x, y);
-            }
-        }
-        panic!("no zero cell found in generated area");
-    }
-
     #[test]
     fn character_list_is_valid() {
         assert_eq!(CHARACTERS[0].name, "Лис");
@@ -1362,33 +1347,31 @@ mod tests {
     fn safe_zone_protects_first_click_area() {
         let mut g = test_game(0x1234_5678, 0);
         assert_eq!(g.safe_zone, None);
-        g.reveal(1, 1);
-        assert_eq!(g.safe_zone, Some((1, 1)));
+        g.reveal(0, 0);
+        assert_eq!(g.safe_zone, Some((0, 0)));
         for dy in -1..=1 {
             for dx in -1..=1 {
                 assert!(
-                    !g.is_mine(1 + dx, 1 + dy),
+                    !g.is_mine(dx, dy),
                     "safe cell ({}, {}) must not be a mine",
-                    1 + dx,
-                    1 + dy
+                    dx,
+                    dy
                 );
             }
         }
-        assert!(g.revealed.contains(&(1, 1)));
+        assert!(g.revealed.contains(&(0, 0)));
     }
 
     #[test]
     fn starting_island_and_void_interactions() {
         let mut g = test_game(1, 0);
-        assert_eq!(g.generated.len(), 49);
-        for y in -3..=3 {
-            for x in -3..=3 {
-                assert!(g.generated.contains(&(x, y)));
-            }
-        }
+        assert_eq!(g.generated.len(), 1);
+        assert!(g.generated.contains(&(0, 0)));
+        assert!(!g.generated.contains(&(1, 0)));
+        assert!(!g.generated.contains(&(0, 1)));
+        assert!(!g.generated.contains(&(-1, 0)));
         assert!(!g.generated.contains(&(4, 0)));
         assert!(!g.generated.contains(&(0, 4)));
-        assert!(!g.generated.contains(&(-4, 0)));
 
         // Clicking/flagging void cells is ignored.
         g.reveal(4, 0);
@@ -1404,6 +1387,13 @@ mod tests {
         g.board_inner = Rect::new(0, 0, 100, 100);
         assert_eq!(generated_cell_at(&g, 0, 0), Some((0, 0)));
         assert_eq!(generated_cell_at(&g, 4 * 2, 0), None);
+
+        // Clicking the single starting cell starts the game and expands the field.
+        g.reveal(0, 0);
+        assert_eq!(g.safe_zone, Some((0, 0)));
+        assert!(g.revealed.contains(&(0, 0)));
+        assert!(g.generated.len() > 1);
+        assert!(g.generated.contains(&(2, 2)));
     }
 
     #[test]
@@ -1445,8 +1435,9 @@ mod tests {
     #[test]
     fn reveal_flood_fill_expands_zero_region() {
         let mut g = test_game(7, 0);
-        let (x, y) = find_zero_cell(&g);
-        g.reveal(x, y);
+        // First click at (0,0) is always safe and has zero adjacent mines.
+        g.reveal(0, 0);
+        let (x, y) = (0, 0);
         assert!(g.revealed.contains(&(x, y)));
         assert!(g.revealed.len() > 1);
         assert!(!g.is_mine(x, y));
@@ -1512,11 +1503,12 @@ mod tests {
     #[test]
     fn reveal_at_starting_island_edge_expands_outward() {
         let mut g = test_game(11, 0);
-        g.reveal(3, 3);
-        assert_eq!(g.safe_zone, Some((3, 3)));
-        assert!(g.revealed.contains(&(3, 3)));
-        assert!(g.generated.contains(&(5, 5)));
-        assert!(g.generated.contains(&(1, 1)));
+        g.reveal(0, 0);
+        assert_eq!(g.safe_zone, Some((0, 0)));
+        assert!(g.revealed.contains(&(0, 0)));
+        assert!(g.generated.contains(&(2, 2)));
+        assert!(g.generated.contains(&(-2, -2)));
+        assert!(g.generated.len() > 1);
     }
 
     #[test]
@@ -1650,16 +1642,7 @@ mod tests {
             },
             path.clone(),
         );
-        g.safe_zone = Some((500, 500));
-
-        let mut cells: Vec<(i32, i32)> = g.generated.iter().copied().collect();
-        cells.sort_unstable();
-        let (sx, sy) = cells
-            .iter()
-            .copied()
-            .find(|&(x, y)| !g.is_mine(x, y))
-            .expect("no safe cell in starting island");
-        g.reveal(sx, sy);
+        g.reveal(0, 0);
         let opened = g.revealed.len();
         assert!(opened >= 1);
         assert_eq!(g.best, opened);
