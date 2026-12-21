@@ -313,7 +313,7 @@ impl Game {
             popup_visible: false,
             needs_center: true,
             board_inner: Rect::default(),
-            hover: None,
+            hover: Some((0, 0)),
             peer_cursor: None,
             pressed: None,
             best: progress.best,
@@ -377,7 +377,7 @@ impl Game {
         self.game_over = false;
         self.popup_visible = false;
         self.needs_center = true;
-        self.hover = None;
+        self.hover = Some(self.start_cursor());
         self.peer_cursor = None;
         self.pressed = None;
         self.new_unlock = None;
@@ -840,12 +840,56 @@ impl Game {
 
     fn center_start_if_needed(&mut self) {
         if self.needs_center && self.board_inner.width > 0 && self.board_inner.height > 0 {
-            let target = match self.finite {
-                Some((w, h)) => (w as i32 / 2, h as i32 / 2),
-                None => (0, 0),
-            };
-            self.recenter(target);
+            self.recenter(self.start_cursor());
             self.needs_center = false;
+        }
+    }
+
+    fn start_cursor(&self) -> (i32, i32) {
+        match self.finite {
+            Some((w, h)) => (w as i32 / 2, h as i32 / 2),
+            None => (0, 0),
+        }
+    }
+
+    fn cursor_move(&mut self, dx: i32, dy: i32) {
+        let (x, y) = self.hover.unwrap_or_else(|| self.start_cursor());
+        self.hover = Some((x.wrapping_add(dx), y.wrapping_add(dy)));
+        self.follow_cursor();
+    }
+
+    fn follow_cursor(&mut self) {
+        let Some((cx, cy)) = self.hover else {
+            return;
+        };
+        if self.board_inner.width == 0 || self.board_inner.height == 0 {
+            return;
+        }
+        let (cell_w, cell_h) = cell_size(self.scale);
+        let cols = self.board_inner.width.div_ceil(cell_w) as i32;
+        let rows = self.board_inner.height.div_ceil(cell_h) as i32;
+        if cols <= 0 || rows <= 0 {
+            return;
+        }
+        let margin_x = 3.min(((cols - 1) / 2).max(0));
+        let margin_y = 3.min(((rows - 1) / 2).max(0));
+
+        let left = cx.wrapping_sub(self.camera.0);
+        if left < margin_x {
+            self.camera.0 = self.camera.0.wrapping_sub(margin_x - left);
+        }
+        let right = self.camera.0.wrapping_add(cols - 1).wrapping_sub(cx);
+        if right < margin_x {
+            self.camera.0 = self.camera.0.wrapping_add(margin_x - right);
+        }
+
+        let top = cy.wrapping_sub(self.camera.1);
+        if top < margin_y {
+            self.camera.1 = self.camera.1.wrapping_sub(margin_y - top);
+        }
+        let bottom = self.camera.1.wrapping_add(rows - 1).wrapping_sub(cy);
+        if bottom < margin_y {
+            self.camera.1 = self.camera.1.wrapping_add(margin_y - bottom);
         }
     }
 
@@ -1047,6 +1091,49 @@ fn generated_cell_at(game: &Game, column: u16, row: u16) -> Option<(i32, i32)> {
     cell_at(game, column, row).filter(|&(gx, gy)| game.generated.contains(&(gx, gy)))
 }
 
+fn single_primary_action(game: &mut Game) {
+    if game.game_over {
+        return;
+    }
+    let Some((x, y)) = game.hover else {
+        return;
+    };
+    if !game.generated.contains(&(x, y)) {
+        return;
+    }
+    game.last_click = Some((x, y));
+    if game.revealed.contains(&(x, y)) {
+        if !game.no_chord && !game.is_mine(x, y) && game.count_mines(x, y) > 0 {
+            game.chord(x, y);
+        }
+    } else {
+        game.reveal(x, y);
+    }
+}
+
+fn single_flag_action(game: &mut Game) {
+    if game.game_over {
+        return;
+    }
+    let Some((x, y)) = game.hover else {
+        return;
+    };
+    if !game.generated.contains(&(x, y)) {
+        return;
+    }
+    game.last_click = Some((x, y));
+    game.toggle_flag(x, y);
+}
+
+fn resolve_action_key(code: KeyCode) -> Option<bool> {
+    // Some(true) = primary (reveal/chord), Some(false) = flag.
+    match code {
+        KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('e') => Some(true),
+        KeyCode::Char('f') => Some(false),
+        _ => None,
+    }
+}
+
 fn handle_key(game: &mut Game, key: KeyEvent) -> bool {
     if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
         return false;
@@ -1054,67 +1141,102 @@ fn handle_key(game: &mut Game, key: KeyEvent) -> bool {
     let raw_ctrl_c = matches!(key.code, KeyCode::Char('\u{3}'));
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) || raw_ctrl_c;
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    let step = if shift { FAST_STEP } else { 1 };
+    let code = normalize_key_code(key.code);
 
-    match normalize_key_code(key.code) {
-        KeyCode::Char('c') if ctrl => true,
-        KeyCode::Char('q') | KeyCode::Esc => true,
+    match code {
+        KeyCode::Char('c') if ctrl => return true,
+        KeyCode::Char('q') | KeyCode::Esc => return true,
         KeyCode::Char('r') => {
             game.save_progress();
             *game = Game::new();
-            false
+            return false;
         }
         KeyCode::Char('+') | KeyCode::Char('=') => {
             game.zoom_in();
-            false
+            return false;
         }
         KeyCode::Char('-') | KeyCode::Char('_') => {
             game.zoom_out();
-            false
+            return false;
         }
-        KeyCode::Tab | KeyCode::Char(' ') if game.game_over => {
-            game.popup_visible = !game.popup_visible;
-            false
+        _ => {}
+    }
+
+    if game.game_over && code == KeyCode::Tab {
+        game.popup_visible = !game.popup_visible;
+        return false;
+    }
+    if game.game_over && game.popup_visible {
+        match code {
+            KeyCode::Char('a') | KeyCode::Left => game.view_character(-1),
+            KeyCode::Char('d') | KeyCode::Right => game.view_character(1),
+            KeyCode::Char('w') | KeyCode::Up => {
+                game.art_scroll = game.art_scroll.saturating_sub(1);
+            }
+            KeyCode::Char('s') | KeyCode::Down => {
+                game.art_scroll = (game.art_scroll + 1).min(game.art_max_scroll);
+            }
+            _ => {}
         }
-        KeyCode::Char('a') | KeyCode::Left if game.game_over && game.popup_visible => {
-            game.view_character(-1);
-            false
+        return false;
+    }
+
+    if let Some(primary) = resolve_action_key(code) {
+        if primary {
+            single_primary_action(game);
+        } else {
+            single_flag_action(game);
         }
-        KeyCode::Char('d') | KeyCode::Right if game.game_over && game.popup_visible => {
-            game.view_character(1);
-            false
-        }
-        KeyCode::Char('w') | KeyCode::Up
-            if game.game_over && game.popup_visible && game.art_max_scroll > 0 =>
-        {
-            game.art_scroll = game.art_scroll.saturating_sub(1);
-            false
-        }
-        KeyCode::Char('s') | KeyCode::Down
-            if game.game_over && game.popup_visible && game.art_max_scroll > 0 =>
-        {
-            game.art_scroll = (game.art_scroll + 1).min(game.art_max_scroll);
-            false
-        }
-        KeyCode::Char('w') | KeyCode::Up => {
-            game.camera.1 = game.camera.1.wrapping_sub(step);
-            false
-        }
-        KeyCode::Char('s') | KeyCode::Down => {
-            game.camera.1 = game.camera.1.wrapping_add(step);
-            false
-        }
-        KeyCode::Char('a') | KeyCode::Left => {
-            game.camera.0 = game.camera.0.wrapping_sub(step);
-            false
-        }
-        KeyCode::Char('d') | KeyCode::Right => {
-            game.camera.0 = game.camera.0.wrapping_add(step);
+        return false;
+    }
+
+    match code {
+        KeyCode::Char('w')
+        | KeyCode::Up
+        | KeyCode::Char('s')
+        | KeyCode::Down
+        | KeyCode::Char('a')
+        | KeyCode::Left
+        | KeyCode::Char('d')
+        | KeyCode::Right => {
+            let step = if shift { FAST_STEP } else { 1 };
+            match code {
+                KeyCode::Char('w') | KeyCode::Up => {
+                    if shift {
+                        game.camera.1 = game.camera.1.wrapping_sub(step);
+                    } else {
+                        game.cursor_move(0, -step);
+                    }
+                }
+                KeyCode::Char('s') | KeyCode::Down => {
+                    if shift {
+                        game.camera.1 = game.camera.1.wrapping_add(step);
+                    } else {
+                        game.cursor_move(0, step);
+                    }
+                }
+                KeyCode::Char('a') | KeyCode::Left => {
+                    if shift {
+                        game.camera.0 = game.camera.0.wrapping_sub(step);
+                    } else {
+                        game.cursor_move(-step, 0);
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Right => {
+                    if shift {
+                        game.camera.0 = game.camera.0.wrapping_add(step);
+                    } else {
+                        game.cursor_move(step, 0);
+                    }
+                }
+                _ => {}
+            }
             false
         }
         KeyCode::Char('c') | KeyCode::Home => {
-            let target = game.safe_zone.unwrap_or((0, 0));
+            let target = game.safe_zone.unwrap_or_else(|| game.start_cursor());
             game.recenter(target);
+            game.hover = Some(target);
             false
         }
         _ => false,
@@ -1133,8 +1255,17 @@ fn release_press(game: &mut Game, button: MouseButton, cell: Option<(i32, i32)>)
 }
 
 fn handle_mouse(game: &mut Game, me: MouseEvent) {
+    let raw_cell = cell_at(game, me.column, me.row);
     let cell = generated_cell_at(game, me.column, me.row);
-    game.hover = cell;
+    let takes_cursor = matches!(
+        me.kind,
+        MouseEventKind::Moved | MouseEventKind::Down(_) | MouseEventKind::Drag(_)
+    );
+    if takes_cursor {
+        if let Some(pos) = raw_cell {
+            game.hover = Some(pos);
+        }
+    }
 
     match me.kind {
         MouseEventKind::ScrollUp => {
@@ -1145,7 +1276,6 @@ fn handle_mouse(game: &mut Game, me: MouseEvent) {
             } else {
                 game.camera.1 = game.camera.1.wrapping_sub(SCROLL_STEP);
             }
-            game.hover = generated_cell_at(game, me.column, me.row);
             return;
         }
         MouseEventKind::ScrollDown => {
@@ -1156,17 +1286,14 @@ fn handle_mouse(game: &mut Game, me: MouseEvent) {
             } else {
                 game.camera.1 = game.camera.1.wrapping_add(SCROLL_STEP);
             }
-            game.hover = generated_cell_at(game, me.column, me.row);
             return;
         }
         MouseEventKind::ScrollLeft => {
             game.camera.0 = game.camera.0.wrapping_sub(SCROLL_STEP);
-            game.hover = generated_cell_at(game, me.column, me.row);
             return;
         }
         MouseEventKind::ScrollRight => {
             game.camera.0 = game.camera.0.wrapping_add(SCROLL_STEP);
-            game.hover = generated_cell_at(game, me.column, me.row);
             return;
         }
         MouseEventKind::Down(MouseButton::Middle) => {
@@ -1180,7 +1307,9 @@ fn handle_mouse(game: &mut Game, me: MouseEvent) {
         }
         MouseEventKind::Drag(MouseButton::Middle) => {
             game.apply_drag(me.column, me.row);
-            game.hover = generated_cell_at(game, me.column, me.row);
+            if let Some(pos) = cell_at(game, me.column, me.row) {
+                game.hover = Some(pos);
+            }
             return;
         }
         _ => {}
@@ -1429,7 +1558,7 @@ fn draw_ui(f: &mut Frame, game: &mut Game) {
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
 
     let help = Paragraph::new(
-        " WASD: камера | ЛКМ: открыть/аккорд | ПКМ: флаг | СКМ: drag | +/-: зум | r: рестарт | q: выход ",
+        " WASD: курсор | Shift+WASD: камера | Space/e: открыть/аккорд | f: флаг | +/-: зум | c: центр | m: меню | q: выход ",
     )
     .style(Style::default().fg(Color::DarkGray));
     f.render_widget(help, chunks[2]);
@@ -2363,6 +2492,7 @@ fn new_single_game(opts: &SingleOptions) -> Game {
     game.track_progress = true;
     game.started_at = None;
     game.needs_center = true;
+    game.hover = Some(game.start_cursor());
     game
 }
 
@@ -2545,8 +2675,17 @@ fn handle_mouse_network(app: &mut App, me: MouseEvent) {
     let Some(net) = net_opt.as_mut() else {
         return;
     };
+    let raw_cell = cell_at(game, me.column, me.row);
     let cell = generated_cell_at(game, me.column, me.row);
-    game.hover = cell;
+    let takes_cursor = matches!(
+        me.kind,
+        MouseEventKind::Moved | MouseEventKind::Down(_) | MouseEventKind::Drag(_)
+    );
+    if takes_cursor {
+        if let Some(pos) = raw_cell {
+            game.hover = Some(pos);
+        }
+    }
 
     match me.kind {
         MouseEventKind::ScrollUp => {
@@ -2557,7 +2696,6 @@ fn handle_mouse_network(app: &mut App, me: MouseEvent) {
             } else {
                 game.camera.1 = game.camera.1.wrapping_sub(SCROLL_STEP);
             }
-            game.hover = generated_cell_at(game, me.column, me.row);
             return;
         }
         MouseEventKind::ScrollDown => {
@@ -2568,17 +2706,14 @@ fn handle_mouse_network(app: &mut App, me: MouseEvent) {
             } else {
                 game.camera.1 = game.camera.1.wrapping_add(SCROLL_STEP);
             }
-            game.hover = generated_cell_at(game, me.column, me.row);
             return;
         }
         MouseEventKind::ScrollLeft => {
             game.camera.0 = game.camera.0.wrapping_sub(SCROLL_STEP);
-            game.hover = generated_cell_at(game, me.column, me.row);
             return;
         }
         MouseEventKind::ScrollRight => {
             game.camera.0 = game.camera.0.wrapping_add(SCROLL_STEP);
-            game.hover = generated_cell_at(game, me.column, me.row);
             return;
         }
         MouseEventKind::Down(MouseButton::Middle) => {
@@ -2592,7 +2727,9 @@ fn handle_mouse_network(app: &mut App, me: MouseEvent) {
         }
         MouseEventKind::Drag(MouseButton::Middle) => {
             game.apply_drag(me.column, me.row);
-            game.hover = generated_cell_at(game, me.column, me.row);
+            if let Some(pos) = cell_at(game, me.column, me.row) {
+                game.hover = Some(pos);
+            }
             return;
         }
         _ => {}
@@ -2742,6 +2879,54 @@ fn activate_menu_row(app: &mut App, row: usize) -> bool {
     }
 }
 
+fn apply_key_action_network(game: &mut Game, net: &mut NetState, primary: bool) {
+    if game.game_over {
+        return;
+    }
+    let Some((x, y)) = game.hover else {
+        return;
+    };
+    if !game.generated.contains(&(x, y)) {
+        return;
+    }
+    game.last_click = Some((x, y));
+    if primary {
+        if game.revealed.contains(&(x, y)) {
+            if !game.no_chord && !game.is_mine(x, y) && game.count_mines(x, y) > 0 {
+                match (net.config.mode, net.role) {
+                    (NetMode::Coop, Role::Client) => {
+                        net.send(NetMsg::ReqChord { x, y });
+                    }
+                    (NetMode::Coop, Role::Host) => {
+                        coop_host_apply_chord(game, net, x, y, true);
+                    }
+                    (NetMode::Duel, _) => duel_local_chord(game, net, x, y),
+                }
+            }
+        } else {
+            match (net.config.mode, net.role) {
+                (NetMode::Coop, Role::Client) => {
+                    net.send(NetMsg::ReqReveal { x, y });
+                }
+                (NetMode::Coop, Role::Host) => {
+                    coop_host_apply_reveal(game, net, x, y, true);
+                }
+                (NetMode::Duel, _) => duel_local_reveal(game, net, x, y),
+            }
+        }
+    } else if !game.revealed.contains(&(x, y)) {
+        match (net.config.mode, net.role) {
+            (NetMode::Coop, Role::Client) => {
+                net.send(NetMsg::ReqSetFlag { x, y });
+            }
+            (NetMode::Coop, Role::Host) => {
+                coop_host_flag(game, net, x, y);
+            }
+            (NetMode::Duel, _) => game.toggle_flag(x, y),
+        }
+    }
+}
+
 fn handle_playing_key(app: &mut App, key: KeyEvent) -> bool {
     if app.net.is_none() {
         let code = normalize_key_code(key.code);
@@ -2789,6 +2974,14 @@ fn handle_playing_key(app: &mut App, key: KeyEvent) -> bool {
             return false;
         }
         _ => {}
+    }
+    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        if let Some(primary) = resolve_action_key(code) {
+            if let Some(net) = app.net.as_mut() {
+                apply_key_action_network(&mut app.game, net, primary);
+            }
+            return false;
+        }
     }
     let _ = handle_key(&mut app.game, key);
     false
@@ -4213,6 +4406,265 @@ mod tests {
         normal.reveal(0, 0);
         assert_eq!(normal.best, normal.revealed.len());
         let _ = fs::remove_file(&normal.save_path);
+    }
+
+    #[test]
+    fn keyboard_cursor_moves_and_camera_autofollows() {
+        let mut g = test_game(1, 0);
+        g.scale = 2; // 2x1 cells
+        g.board_inner = Rect::new(0, 0, 20, 10); // 10x10 visible cells
+        g.camera = (0, 0);
+        g.hover = Some((5, 5));
+
+        handle_key(
+            &mut g,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        assert_eq!(g.hover, Some((6, 5)));
+        assert_eq!(g.camera, (0, 0));
+
+        // RU 'в' (d): cursor reaches 7, which is 2 cells from the right edge.
+        handle_key(
+            &mut g,
+            KeyEvent::new(KeyCode::Char('в'), KeyModifiers::NONE),
+        );
+        assert_eq!(g.hover, Some((7, 5)));
+        assert_eq!(g.camera, (1, 0));
+
+        // RU 'ц' (w) and 'ы' (s) move the cursor vertically by 1.
+        handle_key(
+            &mut g,
+            KeyEvent::new(KeyCode::Char('ц'), KeyModifiers::NONE),
+        );
+        assert_eq!(g.hover, Some((7, 4)));
+        handle_key(
+            &mut g,
+            KeyEvent::new(KeyCode::Char('ы'), KeyModifiers::NONE),
+        );
+        assert_eq!(g.hover, Some((7, 5)));
+        // RU 'ф' (a) moves left.
+        handle_key(
+            &mut g,
+            KeyEvent::new(KeyCode::Char('ф'), KeyModifiers::NONE),
+        );
+        assert_eq!(g.hover, Some((6, 5)));
+
+        // Shift+RU 'ы' moves camera by 5 and leaves the cursor in place.
+        handle_key(
+            &mut g,
+            KeyEvent::new(KeyCode::Char('ы'), KeyModifiers::SHIFT),
+        );
+        assert_eq!(g.hover, Some((6, 5)));
+        assert_eq!(g.camera.1, 5);
+
+        // c/Home centers camera and returns cursor to the start point.
+        g.safe_zone = Some((3, 4));
+        handle_key(&mut g, KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(g.hover, Some((3, 4)));
+        assert_eq!(g.visible_center(), (3, 4));
+
+        // Auto-follow clamps right edge margin to 3 cells.
+        g.camera = (0, 0);
+        g.hover = Some((9, 5));
+        handle_key(&mut g, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(g.hover, Some((10, 5)));
+        assert_eq!(g.camera.0, 4);
+        assert_eq!((g.camera.0 + 9) - 10, 3);
+    }
+
+    #[test]
+    fn keyboard_actions_and_ru_layout() {
+        let mut g = test_game(7, 0);
+        g.hover = Some((0, 0));
+        handle_key(
+            &mut g,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
+        assert_eq!(g.safe_zone, Some((0, 0)));
+        assert!(g.revealed.contains(&(0, 0)));
+
+        // RU 'у' (e) opens a closed safe cell under the cursor.
+        let mut closed: Vec<(i32, i32)> = g
+            .generated
+            .iter()
+            .copied()
+            .filter(|&(x, y)| !g.revealed.contains(&(x, y)) && !g.is_mine(x, y))
+            .collect();
+        closed.sort_unstable();
+        let (ox, oy) = closed[0];
+        g.hover = Some((ox, oy));
+        handle_key(
+            &mut g,
+            KeyEvent::new(KeyCode::Char('у'), KeyModifiers::NONE),
+        );
+        assert!(g.revealed.contains(&(ox, oy)));
+
+        // RU 'а' (f) toggles a flag; EN f removes it; no_flags blocks it.
+        let mut closed: Vec<(i32, i32)> = g
+            .generated
+            .iter()
+            .copied()
+            .filter(|&(x, y)| !g.revealed.contains(&(x, y)))
+            .collect();
+        closed.sort_unstable();
+        let (fx, fy) = closed[0];
+        g.hover = Some((fx, fy));
+        handle_key(
+            &mut g,
+            KeyEvent::new(KeyCode::Char('а'), KeyModifiers::NONE),
+        );
+        assert!(g.flagged.contains(&(fx, fy)));
+        handle_key(
+            &mut g,
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        );
+        assert!(!g.flagged.contains(&(fx, fy)));
+        g.no_flags = true;
+        handle_key(
+            &mut g,
+            KeyEvent::new(KeyCode::Char('а'), KeyModifiers::NONE),
+        );
+        assert!(!g.flagged.contains(&(fx, fy)));
+        g.no_flags = false;
+
+        // Keyboard chord on an open numbered cell.
+        let mut cg = test_game(99, 0);
+        cg.safe_zone = Some((1000, 1000));
+        let mut found = None;
+        'outer: for y in -100..100 {
+            for x in -100..100 {
+                if !cg.is_mine(x, y) && cg.count_mines(x, y) > 0 {
+                    let mut has_mine = false;
+                    let mut has_safe = false;
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            if cg.is_mine(x + dx, y + dy) {
+                                has_mine = true;
+                            } else {
+                                has_safe = true;
+                            }
+                        }
+                    }
+                    if has_mine && has_safe {
+                        found = Some((x, y));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let (cx, cy) = found.expect("no chord cell");
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                cg.generated.insert((cx + dx, cy + dy));
+            }
+        }
+        let neighbors: Vec<(i32, i32)> = (-1..=1)
+            .flat_map(|dy| (-1..=1).map(move |dx| (cx + dx, cy + dy)))
+            .filter(|&(nx, ny)| (nx, ny) != (cx, cy))
+            .collect();
+        let mine_neighbors: Vec<(i32, i32)> = neighbors
+            .iter()
+            .copied()
+            .filter(|&(nx, ny)| cg.is_mine(nx, ny))
+            .collect();
+        let safe_neighbors: Vec<(i32, i32)> = neighbors
+            .iter()
+            .copied()
+            .filter(|&(nx, ny)| !cg.is_mine(nx, ny))
+            .collect();
+        cg.revealed.insert((cx, cy));
+        for &m in &mine_neighbors {
+            cg.flagged.insert(m);
+        }
+        cg.hover = Some((cx, cy));
+        handle_key(&mut cg, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for &s in &safe_neighbors {
+            assert!(cg.revealed.contains(&s));
+        }
+    }
+
+    #[test]
+    fn game_over_tab_toggles_and_space_does_not() {
+        let mut g = test_game(1, 0);
+        g.game_over = true;
+        g.popup_visible = true;
+        handle_key(
+            &mut g,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
+        assert!(g.popup_visible);
+        handle_key(&mut g, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(!g.popup_visible);
+
+        // With the popup hidden, board navigation works again.
+        g.scale = 2;
+        g.board_inner = Rect::new(0, 0, 20, 10);
+        g.camera = (0, 0);
+        g.hover = Some((5, 5));
+        handle_key(
+            &mut g,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        assert_eq!(g.hover, Some((6, 5)));
+
+        // With the popup open, arrows steer the gallery/art, not the cursor.
+        handle_key(&mut g, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(g.popup_visible);
+        let viewed = g.viewed_idx;
+        let hover = g.hover;
+        handle_key(&mut g, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(g.hover, hover);
+        assert_ne!(g.viewed_idx, viewed);
+    }
+
+    #[test]
+    fn mouse_takes_cursor_only_on_real_move_or_click() {
+        let mut g = test_game(1, 0);
+        g.scale = 2; // 2x1 cells
+        g.board_inner = Rect::new(0, 0, 40, 20);
+        g.camera = (0, 0);
+        g.hover = Some((3, 3));
+
+        // Scroll moves the camera, not the cursor.
+        handle_mouse(
+            &mut g,
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(g.hover, Some((3, 3)));
+
+        // Real movement over cell (5,4) takes the cursor.
+        g.camera = (0, 0);
+        handle_mouse(
+            &mut g,
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 10,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(g.hover, Some((5, 4)));
+
+        // Click over cell (1,1) takes the cursor there.
+        g.camera = (0, 0);
+        handle_mouse(
+            &mut g,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(g.hover, Some((1, 1)));
     }
 
     #[test]
