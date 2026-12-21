@@ -2,8 +2,6 @@
 
 Минималистичный терминальный сапёр на Rust (`ratatui` + `crossterm`) с бесконечным и конечным полем.
 
-Это вспомогательный форк для освоения проекта. Оригинал: [hlebnikov11/rs-infinity-minesweeper](https://github.com/hlebnikov11/rs-infinity-minesweeper).
-
 ## Запуск
 
 ```bash
@@ -35,3 +33,6 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo check
 ```
+
+## ✨ Особенности:
+- проект навайбкожен
