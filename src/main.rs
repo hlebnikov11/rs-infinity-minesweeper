@@ -1,8 +1,9 @@
 // src/main.rs
 use crossterm::{
+    cursor::Show,
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
-        MouseEventKind,
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -12,81 +13,120 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Paragraph},
-    Terminal,
+    widgets::{Block, Borders, Clear, Paragraph},
+    Frame, Terminal,
 };
 use std::{
     collections::{HashSet, VecDeque},
-    fs,
-    io,
+    fs, io,
     path::PathBuf,
-    time::Duration,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const BEST_FILE: &str = ".infinite-minesweeper-best";
+const CELL_W: u16 = 3;
+const CELL_H: u16 = 1;
+const SCROLL_STEP: i32 = 3;
+const FAST_STEP: i32 = 5;
+
+const NUM_GLYPHS: [&str; 8] = [" 1 ", " 2 ", " 3 ", " 4 ", " 5 ", " 6 ", " 7 ", " 8 "];
 
 fn best_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let home = std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok())
+        .unwrap_or_else(|| ".".into());
     PathBuf::from(home).join(BEST_FILE)
 }
 
-fn load_best() -> usize {
-    fs::read_to_string(best_path())
+fn load_best_from(path: &std::path::Path) -> usize {
+    fs::read_to_string(path)
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0)
 }
 
-fn save_best(n: usize) {
-    let _ = fs::write(best_path(), n.to_string());
+fn save_best_to(path: &std::path::Path, n: usize) {
+    let _ = fs::write(path, n.to_string());
+}
+
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn random_seed() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    splitmix64(now ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
 const FOX: &str = r#"      /\___/\
-     (  • •  )  увы...
-     (  =^=  )  ты наступил
-       (  )    на мину.
-      _(  )_
-     (__| |__)"#;
+      (  • •  )  увы...
+      (  =^=  )  ты наступил
+        (  )    на мину.
+       _(  )_
+      (__| |__)"#;
 
 struct Game {
+    seed: u64,
     camera: (i32, i32),
     revealed: HashSet<(i32, i32)>,
     flagged: HashSet<(i32, i32)>,
     safe_zone: Option<(i32, i32)>,
-    dragging: Option<(u16, u16)>,
+    exploded: Option<(i32, i32)>,
+    dragging: Option<(u16, u16, (i32, i32))>,
     game_over: bool,
+    popup_visible: bool,
     board_inner: Rect,
     hover: Option<(i32, i32)>,
-    pressed: Option<(i32, i32)>,
+    pressed: Option<(i32, i32, MouseButton)>,
     best: usize,
+    best_path: PathBuf,
 }
 
 impl Game {
     fn new() -> Self {
+        let path = best_path();
+        let best = load_best_from(&path);
+        Self::with_seed_at(random_seed(), best, path)
+    }
+
+    fn with_seed_at(seed: u64, best: usize, best_path: PathBuf) -> Self {
         Self {
+            seed,
             camera: (0, 0),
             revealed: HashSet::new(),
             flagged: HashSet::new(),
             safe_zone: None,
+            exploded: None,
             dragging: None,
             game_over: false,
+            popup_visible: false,
             board_inner: Rect::default(),
             hover: None,
             pressed: None,
-            best: load_best(),
+            best,
+            best_path,
         }
     }
 
     fn is_mine(&self, x: i32, y: i32) -> bool {
         if let Some(safe) = self.safe_zone {
-            if (x - safe.0).abs() <= 1 && (y - safe.1).abs() <= 1 {
+            if (x as i64 - safe.0 as i64).abs() <= 1 && (y as i64 - safe.1 as i64).abs() <= 1 {
                 return false;
             }
         }
-        let mut h = (x as i64).wrapping_mul(374761393) ^ (y as i64).wrapping_mul(668265263);
-        h = h.wrapping_mul(1274126177);
-        h = h ^ (h >> 13);
-        (h.abs() % 100) < 15
+        let key = ((x as u32 as u64) << 32) | (y as u32 as u64);
+        let h = splitmix64(self.seed ^ splitmix64(key));
+        (h % 100) < 15
     }
 
     fn count_mines(&self, x: i32, y: i32) -> u8 {
@@ -94,13 +134,19 @@ impl Game {
         for dy in -1..=1 {
             for dx in -1..=1 {
                 if dx != 0 || dy != 0 {
-                    if self.is_mine(x + dx, y + dy) {
+                    if self.is_mine(x.wrapping_add(dx), y.wrapping_add(dy)) {
                         count += 1;
                     }
                 }
             }
         }
         count
+    }
+
+    fn update_best(&mut self) {
+        if self.revealed.len() > self.best {
+            self.best = self.revealed.len();
+        }
     }
 
     fn reveal(&mut self, x: i32, y: i32) {
@@ -111,39 +157,37 @@ impl Game {
             self.safe_zone = Some((x, y));
         }
         if self.is_mine(x, y) {
-            self.revealed.insert((x, y));
+            self.exploded = Some((x, y));
             self.game_over = true;
-            let opened = self.revealed.len();
-            if opened > self.best {
-                self.best = opened;
-                save_best(opened);
-            }
+            self.popup_visible = true;
+            self.pressed = None;
+            self.update_best();
+            save_best_to(&self.best_path, self.best);
             return;
         }
 
         let mut queue = VecDeque::new();
-        queue.push_back((x, y));
+        if self.revealed.insert((x, y)) {
+            queue.push_back((x, y));
+        }
 
         while let Some((cx, cy)) = queue.pop_front() {
-            if self.revealed.contains(&(cx, cy)) {
+            if self.count_mines(cx, cy) != 0 {
                 continue;
             }
-            self.revealed.insert((cx, cy));
-
-            if self.count_mines(cx, cy) == 0 {
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        let (nx, ny) = (cx + dx, cy + dy);
-                        if !self.revealed.contains(&(nx, ny)) && !self.flagged.contains(&(nx, ny)) {
-                            queue.push_back((nx, ny));
-                        }
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let (nx, ny) = (cx.wrapping_add(dx), cy.wrapping_add(dy));
+                    if !self.flagged.contains(&(nx, ny)) && self.revealed.insert((nx, ny)) {
+                        queue.push_back((nx, ny));
                     }
                 }
             }
         }
+        self.update_best();
     }
 
     fn toggle_flag(&mut self, x: i32, y: i32) {
@@ -172,7 +216,7 @@ impl Game {
                 if dx == 0 && dy == 0 {
                     continue;
                 }
-                let (nx, ny) = (x + dx, y + dy);
+                let (nx, ny) = (x.wrapping_add(dx), y.wrapping_add(dy));
                 if self.flagged.contains(&(nx, ny)) {
                     flag_count += 1;
                 } else if !self.revealed.contains(&(nx, ny)) {
@@ -194,8 +238,10 @@ impl Game {
         let mut closed = Vec::new();
         for dy in -1..=1 {
             for dx in -1..=1 {
-                if dx == 0 && dy == 0 { continue; }
-                let (nx, ny) = (x + dx, y + dy);
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let (nx, ny) = (x.wrapping_add(dx), y.wrapping_add(dy));
                 if self.flagged.contains(&(nx, ny)) {
                     flags += 1;
                 } else if !self.revealed.contains(&(nx, ny)) {
@@ -205,6 +251,62 @@ impl Game {
         }
         (mines, flags, closed)
     }
+
+    fn recenter(&mut self, target: (i32, i32)) {
+        let cols = (self.board_inner.width / CELL_W) as i32;
+        let rows = (self.board_inner.height / CELL_H) as i32;
+        self.camera = (
+            target.0.wrapping_sub(cols / 2),
+            target.1.wrapping_sub(rows / 2),
+        );
+    }
+}
+
+fn normalize_char(c: char) -> char {
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    match lower {
+        '\u{3}' => 'c',
+        'й' => 'q',
+        'ц' => 'w',
+        'у' => 'e',
+        'к' => 'r',
+        'е' => 't',
+        'н' => 'y',
+        'г' => 'u',
+        'ш' => 'i',
+        'щ' => 'o',
+        'з' => 'p',
+        'х' => '[',
+        'ъ' => ']',
+        'ф' => 'a',
+        'ы' => 's',
+        'в' => 'd',
+        'а' => 'f',
+        'п' => 'g',
+        'р' => 'h',
+        'о' => 'j',
+        'л' => 'k',
+        'д' => 'l',
+        'ж' => ';',
+        'э' => '\'',
+        'я' => 'z',
+        'ч' => 'x',
+        'с' => 'c',
+        'м' => 'v',
+        'и' => 'b',
+        'т' => 'n',
+        'ь' => 'm',
+        'б' => ',',
+        'ю' => '.',
+        _ => lower,
+    }
+}
+
+fn normalize_key_code(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(c) => KeyCode::Char(normalize_char(c)),
+        other => other,
+    }
 }
 
 fn get_cell_display(
@@ -213,29 +315,47 @@ fn get_cell_display(
     y: i32,
     is_hover: bool,
     chord_hint: Option<bool>,
-) -> (char, Style) {
+) -> (&'static str, Style) {
     let is_revealed = game.revealed.contains(&(x, y));
     let is_flagged = game.flagged.contains(&(x, y));
+    let is_mine = game.is_mine(x, y);
 
     let mut style = Style::default();
     if is_hover {
         style = style.bg(Color::Indexed(238));
     }
     if let Some(ok) = chord_hint {
-        style = style.bg(if ok { Color::Indexed(22) } else { Color::Indexed(88) });
+        style = style.bg(if ok {
+            Color::Indexed(22)
+        } else {
+            Color::Indexed(88)
+        });
+    }
+
+    if game.exploded == Some((x, y)) {
+        return (
+            " ● ",
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        );
     }
 
     if is_flagged && !is_revealed {
-        return ('⚑', style.fg(Color::Yellow).add_modifier(Modifier::BOLD));
+        if game.game_over && !is_mine {
+            return (" ✕ ", style.fg(Color::Red).add_modifier(Modifier::BOLD));
+        }
+        return (" ⚑ ", style.fg(Color::Yellow).add_modifier(Modifier::BOLD));
     }
 
     if is_revealed {
-        if game.is_mine(x, y) {
-            return ('●', style.fg(Color::Red).add_modifier(Modifier::BOLD));
+        if is_mine {
+            return (" ● ", style.fg(Color::Red).add_modifier(Modifier::BOLD));
         }
         let mines = game.count_mines(x, y);
         if mines == 0 {
-            return (' ', style.fg(Color::DarkGray));
+            return ("   ", style.fg(Color::DarkGray));
         }
         let color = match mines {
             1 => Color::Blue,
@@ -247,270 +367,658 @@ fn get_cell_display(
             7 => Color::White,
             _ => Color::Gray,
         };
-        return (
-            char::from_digit(mines as u32, 10).unwrap(),
-            style.fg(color).add_modifier(Modifier::BOLD),
-        );
+        let glyph = NUM_GLYPHS[(mines.clamp(1, 8) - 1) as usize];
+        return (glyph, style.fg(color).add_modifier(Modifier::BOLD));
     }
 
-    ('░', style.fg(Color::DarkGray))
+    if game.game_over && is_mine {
+        return (" ● ", style.fg(Color::Red).add_modifier(Modifier::BOLD));
+    }
+
+    (" ░ ", style.fg(Color::DarkGray))
+}
+
+fn cell_at(game: &Game, column: u16, row: u16) -> Option<(i32, i32)> {
+    let inner = game.board_inner;
+    let ix = column as i32 - inner.x as i32;
+    let iy = row as i32 - inner.y as i32;
+    if ix < 0 || iy < 0 {
+        return None;
+    }
+    let usable_w = (inner.width / CELL_W) * CELL_W;
+    let usable_h = (inner.height / CELL_H) * CELL_H;
+    if ix >= usable_w as i32 || iy >= usable_h as i32 {
+        return None;
+    }
+    let gx = game.camera.0.wrapping_add(ix / CELL_W as i32);
+    let gy = game.camera.1.wrapping_add(iy / CELL_H as i32);
+    Some((gx, gy))
+}
+
+fn handle_key(game: &mut Game, key: KeyEvent) -> bool {
+    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        return false;
+    }
+    let raw_ctrl_c = matches!(key.code, KeyCode::Char('\u{3}'));
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) || raw_ctrl_c;
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let step = if shift { FAST_STEP } else { 1 };
+
+    match normalize_key_code(key.code) {
+        KeyCode::Char('c') if ctrl => true,
+        KeyCode::Char('q') | KeyCode::Esc => true,
+        KeyCode::Char('r') => {
+            save_best_to(&game.best_path, game.best);
+            *game = Game::new();
+            false
+        }
+        KeyCode::Tab | KeyCode::Char(' ') if game.game_over => {
+            game.popup_visible = !game.popup_visible;
+            false
+        }
+        KeyCode::Char('w') | KeyCode::Up => {
+            game.camera.1 = game.camera.1.wrapping_sub(step);
+            false
+        }
+        KeyCode::Char('s') | KeyCode::Down => {
+            game.camera.1 = game.camera.1.wrapping_add(step);
+            false
+        }
+        KeyCode::Char('a') | KeyCode::Left => {
+            game.camera.0 = game.camera.0.wrapping_sub(step);
+            false
+        }
+        KeyCode::Char('d') | KeyCode::Right => {
+            game.camera.0 = game.camera.0.wrapping_add(step);
+            false
+        }
+        KeyCode::Char('c') | KeyCode::Home => {
+            let target = game.safe_zone.unwrap_or((0, 0));
+            game.recenter(target);
+            false
+        }
+        _ => false,
+    }
+}
+
+fn release_press(game: &mut Game, button: MouseButton, cell: Option<(i32, i32)>) {
+    if let Some((px, py, pb)) = game.pressed {
+        if pb == button {
+            game.pressed = None;
+            if cell == Some((px, py)) {
+                game.chord(px, py);
+            }
+        }
+    }
+}
+
+fn handle_mouse(game: &mut Game, me: MouseEvent) {
+    let cell = cell_at(game, me.column, me.row);
+    game.hover = cell;
+
+    match me.kind {
+        MouseEventKind::ScrollUp => {
+            if me.modifiers.contains(KeyModifiers::SHIFT) {
+                game.camera.0 = game.camera.0.wrapping_sub(SCROLL_STEP);
+            } else {
+                game.camera.1 = game.camera.1.wrapping_sub(SCROLL_STEP);
+            }
+            game.hover = cell_at(game, me.column, me.row);
+            return;
+        }
+        MouseEventKind::ScrollDown => {
+            if me.modifiers.contains(KeyModifiers::SHIFT) {
+                game.camera.0 = game.camera.0.wrapping_add(SCROLL_STEP);
+            } else {
+                game.camera.1 = game.camera.1.wrapping_add(SCROLL_STEP);
+            }
+            game.hover = cell_at(game, me.column, me.row);
+            return;
+        }
+        MouseEventKind::ScrollLeft => {
+            game.camera.0 = game.camera.0.wrapping_sub(SCROLL_STEP);
+            game.hover = cell_at(game, me.column, me.row);
+            return;
+        }
+        MouseEventKind::ScrollRight => {
+            game.camera.0 = game.camera.0.wrapping_add(SCROLL_STEP);
+            game.hover = cell_at(game, me.column, me.row);
+            return;
+        }
+        MouseEventKind::Down(MouseButton::Middle) => {
+            game.dragging = Some((me.column, me.row, game.camera));
+            game.pressed = None;
+            return;
+        }
+        MouseEventKind::Up(MouseButton::Middle) => {
+            game.dragging = None;
+            return;
+        }
+        MouseEventKind::Drag(MouseButton::Middle) => {
+            if let Some((sx, sy, cam)) = game.dragging {
+                let dx = sx as i32 - me.column as i32;
+                let dy = sy as i32 - me.row as i32;
+                game.camera = (
+                    cam.0.wrapping_add(dx / CELL_W as i32),
+                    cam.1.wrapping_add(dy / CELL_H as i32),
+                );
+            }
+            game.hover = cell_at(game, me.column, me.row);
+            return;
+        }
+        _ => {}
+    }
+
+    if game.game_over {
+        game.pressed = None;
+        return;
+    }
+
+    match me.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some((gx, gy)) = cell {
+                if game.revealed.contains(&(gx, gy)) {
+                    if !game.is_mine(gx, gy) && game.count_mines(gx, gy) > 0 {
+                        game.pressed = Some((gx, gy, MouseButton::Left));
+                    }
+                } else {
+                    game.reveal(gx, gy);
+                }
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            release_press(game, MouseButton::Left, cell);
+        }
+        MouseEventKind::Down(MouseButton::Right) => {
+            if let Some((gx, gy)) = cell {
+                if game.revealed.contains(&(gx, gy)) {
+                    if !game.is_mine(gx, gy) && game.count_mines(gx, gy) > 0 {
+                        game.pressed = Some((gx, gy, MouseButton::Right));
+                    }
+                } else {
+                    game.toggle_flag(gx, gy);
+                }
+            }
+        }
+        MouseEventKind::Up(MouseButton::Right) => {
+            release_press(game, MouseButton::Right, cell);
+        }
+        _ => {}
+    }
+}
+
+fn draw_ui(f: &mut Frame, game: &mut Game) {
+    let area = f.area();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    let status = Line::from(vec![
+        Span::styled(" ⚑ ", Style::default().fg(Color::Yellow)),
+        Span::styled(
+            format!("{}", game.flagged.len()),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(" открыто: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{}", game.revealed.len()),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(" рекорд: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{}", game.best),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(" камера: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("({}, {})", game.camera.0, game.camera.1),
+            Style::default().fg(Color::Cyan),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(status), chunks[0]);
+
+    let block = Block::bordered()
+        .title(" MINESWEEPER ")
+        .title_alignment(Alignment::Center)
+        .border_style(Style::default().fg(Color::DarkGray));
+    let inner = block.inner(chunks[1]);
+    game.board_inner = inner;
+    f.render_widget(block, chunks[1]);
+
+    let chord_cells: HashSet<(i32, i32)> = if let Some((px, py, _)) = game.pressed {
+        if game.revealed.contains(&(px, py)) && !game.is_mine(px, py) {
+            let (_, _, closed) = game.chord_neighbors(px, py);
+            closed.into_iter().collect()
+        } else {
+            HashSet::new()
+        }
+    } else {
+        HashSet::new()
+    };
+
+    let chord_ok = if let Some((px, py, _)) = game.pressed {
+        if game.revealed.contains(&(px, py)) && !game.is_mine(px, py) {
+            let (mines, flags, _) = game.chord_neighbors(px, py);
+            Some(flags == mines)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let cols = inner.width / CELL_W;
+    let rows = inner.height / CELL_H;
+    let mut lines = Vec::with_capacity(rows as usize);
+    for y in 0..rows {
+        let mut spans = Vec::with_capacity(cols as usize);
+        let gy = game.camera.1.wrapping_add(y as i32);
+        for x in 0..cols {
+            let gx = game.camera.0.wrapping_add(x as i32);
+            let is_hover = game.hover == Some((gx, gy));
+            let hint = if chord_cells.contains(&(gx, gy)) {
+                chord_ok
+            } else {
+                None
+            };
+            let (text, style) = get_cell_display(game, gx, gy, is_hover, hint);
+            spans.push(Span::styled(text, style));
+        }
+        lines.push(Line::from(spans));
+    }
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+
+    if game.game_over && game.popup_visible {
+        let w = 40.min(inner.width);
+        let h = 14.min(inner.height);
+        if w > 0 && h > 0 {
+            let cx = inner.x + (inner.width - w) / 2;
+            let cy = inner.y + (inner.height - h) / 2;
+            let popup_area = Rect::new(cx, cy, w, h);
+
+            f.render_widget(Clear, popup_area);
+
+            let bg_style = Style::default().bg(Color::Indexed(236));
+            let border = Block::default()
+                .borders(Borders::ALL)
+                .title(" GAME OVER ")
+                .title_alignment(Alignment::Center)
+                .border_style(Style::default().fg(Color::Red))
+                .style(bg_style);
+
+            let fox_lines: Vec<Line> = FOX
+                .lines()
+                .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(Color::Red))))
+                .collect();
+
+            let mut popup_lines = vec![Line::from("")];
+            popup_lines.extend(fox_lines);
+            popup_lines.push(Line::from(""));
+            popup_lines.push(Line::from(vec![
+                Span::styled("  открыто: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{}", game.revealed.len()),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            popup_lines.push(Line::from(vec![
+                Span::styled("  рекорд:  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{}", game.best),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            popup_lines.push(Line::from(""));
+            popup_lines.push(Line::from(Span::styled(
+                "  [r] рестарт   [q] выход",
+                Style::default().fg(Color::DarkGray),
+            )));
+
+            let popup_text = Paragraph::new(Text::from(popup_lines))
+                .alignment(Alignment::Left)
+                .style(bg_style)
+                .block(border);
+            f.render_widget(popup_text, popup_area);
+        }
+    }
+
+    let help = Paragraph::new(
+        " WASD/arrows: камера | ЛКМ: открыть/аккорд | ПКМ: флаг/аккорд | СКМ: drag | r: рестарт | q: выход ",
+    )
+    .style(Style::default().fg(Color::DarkGray));
+    f.render_widget(help, chunks[2]);
 }
 
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     game: &mut Game,
 ) -> io::Result<()> {
+    let mut dirty = true;
     loop {
-        // Мгновенная обработка всех накопившихся событий
-        while event::poll(Duration::ZERO)? {
-            match event::read()? {
-                Event::Key(key) => {
-                    if key.kind == KeyEventKind::Press {
-                        match key.code {
-                            KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                            KeyCode::Char('r') => *game = Game::new(),
-                            _ if game.game_over => {}
-                            KeyCode::Char('w') | KeyCode::Up => game.camera.1 -= 1,
-                            KeyCode::Char('s') | KeyCode::Down => game.camera.1 += 1,
-                            KeyCode::Char('a') | KeyCode::Left => game.camera.0 -= 1,
-                            KeyCode::Char('d') | KeyCode::Right => game.camera.0 += 1,
-                            _ => {}
-                        }
-                    }
-                }
-                Event::Mouse(me) => {
-                    let ix = me.column as i32 - game.board_inner.x as i32;
-                    let iy = me.row as i32 - game.board_inner.y as i32;
-                    let inside = ix >= 0
-                        && iy >= 0
-                        && ix < game.board_inner.width as i32
-                        && iy < game.board_inner.height as i32;
-                    let gx = game.camera.0 + ix;
-                    let gy = game.camera.1 + iy;
-
-                    if inside {
-                        game.hover = Some((gx, gy));
-                    } else {
-                        game.hover = None;
-                    }
-
-                    if game.game_over {
-                        continue;
-                    }
-
-                    match me.kind {
-                        MouseEventKind::Down(MouseButton::Left) if inside => {
-                            if game.revealed.contains(&(gx, gy)) && !game.is_mine(gx, gy) {
-                                game.pressed = Some((gx, gy));
-                            } else {
-                                game.reveal(gx, gy);
-                            }
-                        }
-                        MouseEventKind::Up(MouseButton::Left) => {
-                            if let Some((px, py)) = game.pressed.take() {
-                                if px == gx && py == gy {
-                                    game.chord(px, py);
-                                }
-                            }
-                        }
-                        MouseEventKind::Down(MouseButton::Right) if inside => {
-                            if game.revealed.contains(&(gx, gy)) && !game.is_mine(gx, gy) {
-                                game.pressed = Some((gx, gy));
-                            } else {
-                                game.toggle_flag(gx, gy);
-                            }
-                        }
-                        MouseEventKind::Up(MouseButton::Right) => {
-                            if let Some((px, py)) = game.pressed.take() {
-                                if px == gx && py == gy {
-                                    game.chord(px, py);
-                                }
-                            }
-                        }
-                        MouseEventKind::Down(MouseButton::Middle) => {
-                            game.dragging = Some((me.column, me.row));
-                            game.pressed = None;
-                        }
-                        MouseEventKind::Up(MouseButton::Middle) => {
-                            game.dragging = None;
-                        }
-                        MouseEventKind::Drag(MouseButton::Middle) => {
-                            if let Some((sx, sy)) = game.dragging {
-                                game.camera.0 += sx as i32 - me.column as i32;
-                                game.camera.1 += sy as i32 - me.row as i32;
-                                game.dragging = Some((me.column, me.row));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Event::Resize(_, _) => {}
-                _ => {}
-            }
+        if dirty {
+            terminal.draw(|f| draw_ui(f, game))?;
+            dirty = false;
         }
 
-        terminal.draw(|f| {
-            let area = f.area();
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1),
-                    Constraint::Min(1),
-                    Constraint::Length(1),
-                ])
-                .split(area);
-
-            let status = Line::from(vec![
-                Span::styled(" ⚑ ", Style::default().fg(Color::Yellow)),
-                Span::styled(
-                    format!("{}", game.flagged.len()),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("  "),
-                Span::styled(" открыто: ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!("{}", game.revealed.len()),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("  "),
-                Span::styled(" рекорд: ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!("{}", game.best),
-                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("  "),
-                Span::styled(" камера: ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!("({}, {})", game.camera.0, game.camera.1),
-                    Style::default().fg(Color::Cyan),
-                ),
-            ]);
-            f.render_widget(Paragraph::new(status), chunks[0]);
-
-            let block = Block::bordered()
-                .title(" MINESWEEPER ")
-                .title_alignment(Alignment::Center)
-                .border_style(Style::default().fg(Color::DarkGray));
-            let inner = block.inner(chunks[1]);
-            game.board_inner = inner;
-            f.render_widget(block.clone(), chunks[1]);
-
-            let chord_cells: HashSet<(i32, i32)> = if let Some((px, py)) = game.pressed {
-                if game.revealed.contains(&(px, py)) && !game.is_mine(px, py) {
-                    let (_, _, closed) = game.chord_neighbors(px, py);
-                    closed.into_iter().collect()
-                } else {
-                    HashSet::new()
+        if event::poll(Duration::from_millis(100))? {
+            dirty = true;
+            loop {
+                match event::read()? {
+                    Event::Key(key) => {
+                        if handle_key(game, key) {
+                            return Ok(());
+                        }
+                    }
+                    Event::Mouse(me) => handle_mouse(game, me),
+                    Event::Resize(_, _) => {}
+                    _ => {}
                 }
-            } else {
-                HashSet::new()
-            };
-
-            let chord_ok = if let Some((px, py)) = game.pressed {
-                if game.revealed.contains(&(px, py)) && !game.is_mine(px, py) {
-                    let (mines, flags, _) = game.chord_neighbors(px, py);
-                    Some(flags >= mines)
-                } else {
-                    None
+                if !event::poll(Duration::ZERO)? {
+                    break;
                 }
-            } else {
-                None
-            };
-
-            let mut lines = Vec::new();
-            for y in 0..inner.height {
-                let mut spans = Vec::new();
-                for x in 0..inner.width {
-                    let gx = game.camera.0 + x as i32;
-                    let gy = game.camera.1 + y as i32;
-                    let is_hover = game.hover == Some((gx, gy));
-                    let hint = if chord_cells.contains(&(gx, gy)) { chord_ok } else { None };
-                    let (ch, style) = get_cell_display(game, gx, gy, is_hover, hint);
-                    spans.push(Span::styled(ch.to_string(), style));
-                }
-                lines.push(Line::from(spans));
             }
-            f.render_widget(Paragraph::new(Text::from(lines)), inner);
+        }
+    }
+}
 
-            if game.game_over {
-                let w = 36;
-                let h = 13;
-                let cx = inner.x + inner.width.saturating_sub(w) / 2;
-                let cy = inner.y + inner.height.saturating_sub(h) / 2;
-                let popup_area = Rect::new(cx, cy, w, h);
+struct TerminalGuard;
 
-                let bg_style = Style::default().bg(Color::Indexed(236));
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        if let Err(e) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
+            let _ = disable_raw_mode();
+            return Err(e);
+        }
+        Ok(Self)
+    }
+}
 
-                let border = Block::default()
-                    .borders(Borders::ALL)
-                    .title(" GAME OVER ")
-                    .title_alignment(Alignment::Center)
-                    .border_style(Style::default().fg(Color::Red));
-                f.render_widget(border, popup_area);
-
-                let bg_fill: Vec<Line> = (0..h)
-                    .map(|_| Line::from(Span::styled(" ".repeat(w as usize), bg_style)))
-                    .collect();
-                f.render_widget(Paragraph::new(Text::from(bg_fill)), popup_area);
-
-                let fox_lines: Vec<Line> = FOX
-                    .lines()
-                    .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(Color::Red))))
-                    .collect();
-
-                let mut popup_lines = vec![Line::from("")];
-                popup_lines.extend(fox_lines);
-                popup_lines.push(Line::from(""));
-                popup_lines.push(Line::from(vec![
-                    Span::styled("  открыто: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        format!("{}", game.revealed.len()),
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                popup_lines.push(Line::from(vec![
-                    Span::styled("  рекорд:  ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        format!("{}", game.best),
-                        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                popup_lines.push(Line::from(""));
-                popup_lines.push(Line::from(Span::styled(
-                    "  [r] рестарт   [q] выход",
-                    Style::default().fg(Color::DarkGray),
-                )));
-
-                let popup_text = Paragraph::new(Text::from(popup_lines)).alignment(Alignment::Left);
-                f.render_widget(popup_text, popup_area);
-            }
-
-            let help = Paragraph::new(" WASD/arrows: камера | ЛКМ: открыть/аккорд | ПКМ: флаг/аккорд | СКМ: drag | r: рестарт | q: выход ")
-                .style(Style::default().fg(Color::DarkGray));
-            f.render_widget(help, chunks[2]);
-        })?;
-
-        std::thread::sleep(Duration::from_millis(8));
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture, Show);
     }
 }
 
 fn main() -> io::Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
+    let _guard = TerminalGuard::enter()?;
+    let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
-
     let mut game = Game::new();
     let result = run_app(&mut terminal, &mut game);
-
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
-
+    save_best_to(&game.best_path, game.best);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_best_path(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "infinite-minesweeper-test-{}-{}-{}.best",
+            std::process::id(),
+            tag,
+            nanos
+        ))
+    }
+
+    fn test_game(seed: u64, best: usize) -> Game {
+        Game::with_seed_at(seed, best, temp_best_path("game"))
+    }
+
+    fn find_zero_cell(game: &Game) -> (i32, i32) {
+        for y in -100..100 {
+            for x in -100..100 {
+                if !game.is_mine(x, y) && game.count_mines(x, y) == 0 {
+                    return (x, y);
+                }
+            }
+        }
+        panic!("no zero cell found");
+    }
+
+    #[test]
+    fn safe_zone_protects_first_click_area() {
+        let mut g = test_game(0x1234_5678, 0);
+        assert_eq!(g.safe_zone, None);
+        g.reveal(10, 20);
+        assert_eq!(g.safe_zone, Some((10, 20)));
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                assert!(
+                    !g.is_mine(10 + dx, 20 + dy),
+                    "safe cell ({}, {}) must not be a mine",
+                    10 + dx,
+                    20 + dy
+                );
+            }
+        }
+        assert!(g.revealed.contains(&(10, 20)));
+    }
+
+    #[test]
+    fn is_mine_is_deterministic_for_same_seed() {
+        let a = test_game(42, 0);
+        let b = test_game(42, 0);
+        for y in -20..20 {
+            for x in -20..20 {
+                assert_eq!(a.is_mine(x, y), b.is_mine(x, y));
+            }
+        }
+        let c = test_game(43, 0);
+        let mut diff = 0;
+        for y in -20..20 {
+            for x in -20..20 {
+                if a.is_mine(x, y) != c.is_mine(x, y) {
+                    diff += 1;
+                }
+            }
+        }
+        assert!(diff > 0, "different seeds must produce different boards");
+    }
+
+    #[test]
+    fn reveal_flood_fill_expands_zero_region() {
+        let mut g = test_game(7, 0);
+        let (x, y) = find_zero_cell(&g);
+        g.reveal(x, y);
+        assert!(g.revealed.contains(&(x, y)));
+        assert!(g.revealed.len() > 1);
+        assert!(!g.is_mine(x, y));
+
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let (nx, ny) = (x + dx, y + dy);
+                assert!(g.revealed.contains(&(nx, ny)));
+                assert!(!g.is_mine(nx, ny));
+            }
+        }
+
+        for &(rx, ry) in &g.revealed {
+            assert!(!g.is_mine(rx, ry), "flood fill must never reveal a mine");
+            if g.count_mines(rx, ry) == 0 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        assert!(
+                            g.revealed.contains(&(rx + dx, ry + dy)),
+                            "all neighbors of a zero cell must be revealed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chord_requires_exact_flag_count_and_reveals_safe_neighbors() {
+        let mut g = test_game(99, 0);
+        g.safe_zone = Some((1000, 1000));
+
+        let mut found = None;
+        'outer: for y in -100..100 {
+            for x in -100..100 {
+                if !g.is_mine(x, y) && g.count_mines(x, y) > 0 {
+                    let mut has_mine = false;
+                    let mut has_safe = false;
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            if g.is_mine(x + dx, y + dy) {
+                                has_mine = true;
+                            } else {
+                                has_safe = true;
+                            }
+                        }
+                    }
+                    if has_mine && has_safe {
+                        found = Some((x, y));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let (x, y) = found.expect("no suitable chord cell");
+
+        let neighbors: Vec<(i32, i32)> = (-1..=1)
+            .flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy)))
+            .filter(|&(nx, ny)| (nx, ny) != (x, y))
+            .collect();
+        let mine_neighbors: Vec<(i32, i32)> = neighbors
+            .iter()
+            .copied()
+            .filter(|&(nx, ny)| g.is_mine(nx, ny))
+            .collect();
+        let safe_neighbors: Vec<(i32, i32)> = neighbors
+            .iter()
+            .copied()
+            .filter(|&(nx, ny)| !g.is_mine(nx, ny))
+            .collect();
+
+        // Fewer flags than mines: chord does nothing.
+        g.revealed.clear();
+        g.revealed.insert((x, y));
+        g.flagged.clear();
+        for &m in mine_neighbors.iter().skip(1) {
+            g.flagged.insert(m);
+        }
+        g.chord(x, y);
+        for &s in &safe_neighbors {
+            assert!(!g.revealed.contains(&s));
+        }
+
+        // More flags than mines: chord does nothing.
+        g.flagged.clear();
+        for &m in &mine_neighbors {
+            g.flagged.insert(m);
+        }
+        if let Some(&extra) = safe_neighbors.first() {
+            g.flagged.insert(extra);
+        }
+        g.chord(x, y);
+        for &s in &safe_neighbors {
+            if !g.flagged.contains(&s) {
+                assert!(!g.revealed.contains(&s));
+            }
+        }
+
+        // Exact flag count: all unflagged safe neighbors open.
+        g.revealed.clear();
+        g.revealed.insert((x, y));
+        g.flagged.clear();
+        for &m in &mine_neighbors {
+            g.flagged.insert(m);
+        }
+        g.chord(x, y);
+        for &s in &safe_neighbors {
+            assert!(g.revealed.contains(&s), "safe neighbor {:?} must open", s);
+        }
+        for &m in &mine_neighbors {
+            assert!(!g.revealed.contains(&m));
+        }
+    }
+
+    #[test]
+    fn best_file_roundtrip() {
+        let path = temp_best_path("roundtrip");
+        assert_eq!(load_best_from(&path), 0);
+        save_best_to(&path, 17);
+        assert_eq!(load_best_from(&path), 17);
+        save_best_to(&path, 42);
+        assert_eq!(load_best_from(&path), 42);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn best_ignores_exploded_mine() {
+        let path = temp_best_path("best");
+        let mut g = Game::with_seed_at(2024, 0, path.clone());
+        g.safe_zone = Some((500, 500));
+
+        let mut safe_cell = None;
+        'find_safe: for y in -200..200 {
+            for x in -200..200 {
+                if !g.is_mine(x, y) {
+                    safe_cell = Some((x, y));
+                    break 'find_safe;
+                }
+            }
+        }
+        let (sx, sy) = safe_cell.expect("no safe cell found");
+        g.reveal(sx, sy);
+        let opened = g.revealed.len();
+        assert!(opened >= 1);
+        assert_eq!(g.best, opened);
+
+        let mut mine = None;
+        'find_mine: for y in -200..200 {
+            for x in -200..200 {
+                if g.is_mine(x, y) && !g.flagged.contains(&(x, y)) && !g.revealed.contains(&(x, y))
+                {
+                    mine = Some((x, y));
+                    break 'find_mine;
+                }
+            }
+        }
+        let (mx, my) = mine.expect("no mine found");
+        g.reveal(mx, my);
+
+        assert!(g.game_over);
+        assert_eq!(g.exploded, Some((mx, my)));
+        assert!(!g.revealed.contains(&(mx, my)));
+        assert_eq!(g.revealed.len(), opened);
+        assert_eq!(g.best, opened);
+        assert_eq!(g.best, g.revealed.len());
+        assert_eq!(load_best_from(&path), opened);
+        let _ = fs::remove_file(&path);
+    }
 }
