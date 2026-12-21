@@ -40,7 +40,7 @@ pub const CHARACTERS: &[Character] = &[
 ⠛⠒⠛⠉⠉⠀⠀⠀⣴⠟⢃⡴⠛⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
 ⠀⠀⠀⠀⠀⠀⠀⠀⠛⠛⠋⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀"##,
         quote: "мяу... это была мина.",
-        unlock: Unlock::Best(50),
+        unlock: Unlock::Best(250),
     },
     Character {
         name: "Хевво",
@@ -64,7 +64,7 @@ pub const CHARACTERS: &[Character] = &[
 ⠀⠀⠀⢸⣿⠀⠀⡟⠀⠀⠀⠀⣿⡀⠀⠀⠀⠀⠀⠀⠀⢀⡇⠀⠀⢀⣴⡟⠁⠀
 ⠀⠀⠀⠘⠿⠶⢶⢧⣦⣦⡴⢾⣥⣽⣤⣤⣤⣤⣤⣤⡴⣯⡤⠴⠶⠛⠋⠀⠀⠀"##,
         quote: "hewwo... и бабах.",
-        unlock: Unlock::Best(150),
+        unlock: Unlock::Total(2500),
     },
     Character {
         name: "Лисёнок",
@@ -87,7 +87,7 @@ pub const CHARACTERS: &[Character] = &[
 ⠀⠀⠀⣸⠁⠀⠀⠀⠀⠀⠀⠀⠀⢸⠺⠦⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢧⠀⠀⠀⠀
 ⠀⠀⢀⠇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠑⠒⠂⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⡄⠀⠀⠀"##,
         quote: "хвост подвёл, но я вернусь.",
-        unlock: Unlock::Best(300),
+        unlock: Unlock::Best(750),
     },
     Character {
         name: "Соня",
@@ -109,7 +109,7 @@ pub const CHARACTERS: &[Character] = &[
 ⠀⠀⠀⠀⠀⠀⠀⠉⣹⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⢻⠀⠀⠀⠀⠀⠀
 ⠀⠀⠀⠀⠀⠀⠀⠀⡿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸⡆⠀⠀⠀⠀⠀"##,
         quote: "даже во сне мины опасны.",
-        unlock: Unlock::Total(500),
+        unlock: Unlock::Total(10000),
     },
     Character {
         name: "Волчонок",
@@ -136,7 +136,7 @@ pub const CHARACTERS: &[Character] = &[
 ⢰⠇⠀⠀⠀⠀⠀⠀⠉⠻⣿⣿⣦⡾⠛⢷⣤⣂⠀⠀⠀⠈⠙⠛⠛⠉⢀⣹⣆⠀⠀⠀⠀⠀⠠⡿⠁⠀⠀⠀⠀⠀⠀⠀⢸⠀⠀⠀⠀⠀
 ⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⢻⡿⣧⠀⢸⠃⣽⠛⠛⢲⠶⣶⠶⠶⠛⠛⠉⠉⠻⣦⡀⠀⠀⢸⡇⠀⠀⠀⠀⠀⠀⠀⠀⣾⠀⠀"##,
         quote: "волк тоже попался.",
-        unlock: Unlock::Best(600),
+        unlock: Unlock::Best(1500),
     },
     Character {
         name: "Мурчик",
@@ -159,7 +159,7 @@ pub const CHARACTERS: &[Character] = &[
 ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠉⢻⣉⠉⠑⠒⠈⠀⢘⠀⠀⣜⠀⠀⠀⠀⠀⠀
 ⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣠⠟⡁⣀⠄⠀⠀⠀⠨⡀⠀⠸⠀⠀⠀⠀⠀⠀"##,
         quote: "мур... ещё одна попытка.",
-        unlock: Unlock::Total(1500),
+        unlock: Unlock::Total(30000),
     },
     Character {
         name: "Пушистик",
@@ -191,7 +191,7 @@ pub const CHARACTERS: &[Character] = &[
 ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⣄⡀⠀⠀⣉⡽⠷⠒⠋⠀⠀⠉⠉⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
 ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠉⠉⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀"##,
         quote: "пушистый финал!",
-        unlock: Unlock::Total(3000),
+        unlock: Unlock::Best(3000),
     },
 ];
 
@@ -211,10 +211,22 @@ pub fn unlocked_count(best: usize, total_opened: usize) -> usize {
         .count()
 }
 
+pub fn format_number(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub fn unlock_label(unlock: Unlock) -> String {
     match unlock {
-        Unlock::Best(threshold) => format!("рекорд {}", threshold),
-        Unlock::Total(threshold) => format!("всего {}", threshold),
+        Unlock::Best(threshold) => format!("рекорд {}", format_number(threshold)),
+        Unlock::Total(threshold) => format!("всего открыто {}", format_number(threshold)),
     }
 }
 

@@ -28,7 +28,9 @@ use std::{
 };
 use unicode_width::UnicodeWidthStr;
 
-const BEST_FILE: &str = ".infinite-minesweeper-best";
+const LEGACY_FILE: &str = ".infinite-minesweeper-best";
+const SAVE_DIR: &str = "infinite-minesweeper";
+const SAVE_FILE: &str = "save.dat";
 const DEFAULT_SCALE: u8 = 2;
 const MIN_SCALE: u8 = 1;
 const MAX_SCALE: u8 = 4;
@@ -53,7 +55,7 @@ fn cell_size(level: u8) -> (u16, u16) {
 struct Progress {
     best: usize,
     total_opened: usize,
-    selected: usize,
+    selected_idx: usize,
 }
 
 fn parse_progress(text: &str) -> Progress {
@@ -66,38 +68,103 @@ fn parse_progress(text: &str) -> Progress {
         [n] => Progress {
             best: *n,
             total_opened: *n,
-            selected: 0,
+            selected_idx: 0,
         },
         [best, total, ..] => Progress {
             best: *best,
             total_opened: *total,
-            selected: nums.get(2).copied().unwrap_or(0),
+            selected_idx: nums.get(2).copied().unwrap_or(0),
         },
     }
 }
 
-fn load_progress_from(path: &Path) -> Progress {
+fn load_save_from(path: &Path) -> Progress {
     fs::read_to_string(path)
         .map(|s| parse_progress(&s))
         .unwrap_or_default()
 }
 
-fn save_progress_to(path: &Path, progress: &Progress) {
+fn save_to(path: &Path, progress: &Progress) {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = fs::create_dir_all(parent);
+    }
     let _ = fs::write(
         path,
         format!(
             "{} {} {}\n",
-            progress.best, progress.total_opened, progress.selected
+            progress.best, progress.total_opened, progress.selected_idx
         ),
     );
 }
 
-fn best_path() -> PathBuf {
-    let home = std::env::var("HOME")
-        .ok()
-        .or_else(|| std::env::var("USERPROFILE").ok())
-        .unwrap_or_else(|| ".".into());
-    PathBuf::from(home).join(BEST_FILE)
+fn load_with_migration(new_path: &Path, legacy_paths: &[PathBuf]) -> Progress {
+    if new_path.exists() {
+        return load_save_from(new_path);
+    }
+    for legacy in legacy_paths {
+        if legacy.exists() {
+            let progress = load_save_from(legacy);
+            save_to(new_path, &progress);
+            return progress;
+        }
+    }
+    Progress::default()
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+}
+
+fn save_base_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("APPDATA").filter(|v| !v.is_empty()))
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        home_dir().map(|home| home.join("Library").join("Application Support"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home_dir().map(|home| home.join(".local").join("share")))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    {
+        home_dir()
+    }
+}
+
+fn save_path() -> PathBuf {
+    let base = save_base_dir().unwrap_or_else(std::env::temp_dir);
+    base.join(SAVE_DIR).join(SAVE_FILE)
+}
+
+fn legacy_save_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(home) = home_dir() {
+        paths.push(home.join(LEGACY_FILE));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(profile).join(LEGACY_FILE);
+        if !paths.contains(&candidate) {
+            paths.push(candidate);
+        }
+    }
+    paths
 }
 
 fn splitmix64(mut z: u64) -> u64 {
@@ -154,12 +221,13 @@ struct Game {
     pressed: Option<(i32, i32, MouseButton)>,
     best: usize,
     total_opened: usize,
-    selected: usize,
+    selected_idx: usize,
+    viewed_idx: usize,
     new_unlock: Option<usize>,
     was_unlocked: Vec<bool>,
     art_scroll: usize,
     art_max_scroll: usize,
-    best_path: PathBuf,
+    save_path: PathBuf,
 }
 
 fn starting_generated() -> HashSet<(i32, i32)> {
@@ -174,19 +242,19 @@ fn starting_generated() -> HashSet<(i32, i32)> {
 
 impl Game {
     fn new() -> Self {
-        let path = best_path();
-        let progress = load_progress_from(&path);
+        let path = save_path();
+        let progress = load_with_migration(&path, &legacy_save_paths());
         Self::with_progress_at(random_seed(), progress, path)
     }
 
-    fn with_progress_at(seed: u64, progress: Progress, best_path: PathBuf) -> Self {
+    fn with_progress_at(seed: u64, progress: Progress, save_path: PathBuf) -> Self {
         let was_unlocked: Vec<bool> = (0..CHARACTERS.len())
             .map(|i| arts::is_unlocked(i, progress.best, progress.total_opened))
             .collect();
-        let selected = if progress.selected < CHARACTERS.len()
-            && arts::is_unlocked(progress.selected, progress.best, progress.total_opened)
+        let selected_idx = if progress.selected_idx < CHARACTERS.len()
+            && arts::is_unlocked(progress.selected_idx, progress.best, progress.total_opened)
         {
-            progress.selected
+            progress.selected_idx
         } else {
             (0..CHARACTERS.len())
                 .find(|&i| arts::is_unlocked(i, progress.best, progress.total_opened))
@@ -210,12 +278,13 @@ impl Game {
             pressed: None,
             best: progress.best,
             total_opened: progress.total_opened,
-            selected,
+            selected_idx,
+            viewed_idx: selected_idx,
             new_unlock: None,
             was_unlocked,
             art_scroll: 0,
             art_max_scroll: 0,
-            best_path,
+            save_path,
         }
     }
 
@@ -223,12 +292,12 @@ impl Game {
         Progress {
             best: self.best,
             total_opened: self.total_opened,
-            selected: self.selected,
+            selected_idx: self.selected_idx,
         }
     }
 
     fn save_progress(&self) {
-        save_progress_to(&self.best_path, &self.progress());
+        save_to(&self.save_path, &self.progress());
     }
 
     fn is_mine(&self, x: i32, y: i32) -> bool {
@@ -270,7 +339,6 @@ impl Game {
             if now_unlocked && !self.was_unlocked[i] {
                 self.was_unlocked[i] = true;
                 self.new_unlock = Some(i);
-                self.selected = i;
             }
         }
     }
@@ -279,25 +347,28 @@ impl Game {
         self.game_over = true;
         self.popup_visible = true;
         self.pressed = None;
-        self.art_scroll = 0;
         self.update_best();
-        if let Some(i) = self.new_unlock {
-            self.selected = i;
-        } else if !arts::is_unlocked(self.selected, self.best, self.total_opened) {
-            self.selected = (0..CHARACTERS.len())
+        if !arts::is_unlocked(self.selected_idx, self.best, self.total_opened) {
+            self.selected_idx = (0..CHARACTERS.len())
                 .find(|&i| arts::is_unlocked(i, self.best, self.total_opened))
                 .unwrap_or(0);
         }
+        self.viewed_idx = self.selected_idx;
+        self.art_scroll = 0;
         self.save_progress();
     }
 
-    fn select_character(&mut self, delta: isize) {
+    fn view_character(&mut self, delta: isize) {
         let len = CHARACTERS.len();
         if len == 0 {
             return;
         }
-        self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
+        self.viewed_idx = (self.viewed_idx as isize + delta).rem_euclid(len as isize) as usize;
         self.art_scroll = 0;
+        if arts::is_unlocked(self.viewed_idx, self.best, self.total_opened) {
+            self.selected_idx = self.viewed_idx;
+            self.save_progress();
+        }
     }
 
     fn generate_around(&mut self, cx: i32, cy: i32, radius: i32) {
@@ -692,11 +763,11 @@ fn handle_key(game: &mut Game, key: KeyEvent) -> bool {
             false
         }
         KeyCode::Char('a') | KeyCode::Left if game.game_over && game.popup_visible => {
-            game.select_character(-1);
+            game.view_character(-1);
             false
         }
         KeyCode::Char('d') | KeyCode::Right if game.game_over && game.popup_visible => {
-            game.select_character(1);
+            game.view_character(1);
             false
         }
         KeyCode::Char('w') | KeyCode::Up
@@ -1035,10 +1106,9 @@ fn render_game_over(f: &mut Frame, game: &mut Game, screen: Rect) {
         return;
     }
 
-    let idx = game.selected.min(CHARACTERS.len() - 1);
+    let idx = game.viewed_idx.min(CHARACTERS.len() - 1);
     let ch = &CHARACTERS[idx];
     let unlocked = arts::is_unlocked(idx, game.best, game.total_opened);
-    let is_new = game.new_unlock == Some(idx);
 
     let fox_lines: Vec<String> = arts::FOX.lines().map(|l| l.to_string()).collect();
 
@@ -1125,9 +1195,17 @@ fn render_game_over(f: &mut Frame, game: &mut Game, screen: Rect) {
         info.push(Line::from(Span::styled(" ???", name_style.fg(Color::Gray))));
     }
 
-    if is_new {
+    if let Some(new_idx) = game.new_unlock.filter(|&i| i < CHARACTERS.len()) {
+        let suffix = if game.viewed_idx == new_idx {
+            ""
+        } else {
+            " (листай ←/→)"
+        };
         info.push(Line::from(Span::styled(
-            " ★ Новый персонаж открыт!",
+            format!(
+                " ★ Новый персонаж открыт: {}!{}",
+                CHARACTERS[new_idx].name, suffix
+            ),
             Style::default()
                 .fg(Color::Yellow)
                 .bg(POPUP_BG)
@@ -1304,13 +1382,26 @@ mod tests {
     use super::*;
     use crate::arts::Unlock;
 
-    fn temp_best_path(tag: &str) -> PathBuf {
+    fn temp_save_path(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         std::env::temp_dir().join(format!(
-            "infinite-minesweeper-test-{}-{}-{}.best",
+            "infinite-minesweeper-test-{}-{}-{}.dat",
+            std::process::id(),
+            tag,
+            nanos
+        ))
+    }
+
+    fn temp_dir_path(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "infinite-minesweeper-test-dir-{}-{}-{}",
             std::process::id(),
             tag,
             nanos
@@ -1323,9 +1414,9 @@ mod tests {
             Progress {
                 best,
                 total_opened: 0,
-                selected: 0,
+                selected_idx: 0,
             },
-            temp_best_path("game"),
+            temp_save_path("game"),
         )
     }
 
@@ -1612,25 +1703,25 @@ mod tests {
 
     #[test]
     fn progress_file_roundtrip_and_legacy_format() {
-        let path = temp_best_path("progress");
+        let path = temp_save_path("progress");
 
         let progress = Progress {
             best: 12,
             total_opened: 345,
-            selected: 3,
+            selected_idx: 3,
         };
-        save_progress_to(&path, &progress);
-        assert_eq!(load_progress_from(&path), progress);
+        save_to(&path, &progress);
+        assert_eq!(load_save_from(&path), progress);
 
-        // Old one-number format: best = n, total_opened = n, selected = 0.
+        // Old one-number format: best = n, total_opened = n, selected_idx = 0.
         fs::write(&path, "42\n").unwrap();
-        let legacy = load_progress_from(&path);
+        let legacy = load_save_from(&path);
         assert_eq!(
             legacy,
             Progress {
                 best: 42,
                 total_opened: 42,
-                selected: 0
+                selected_idx: 0
             }
         );
 
@@ -1638,14 +1729,42 @@ mod tests {
     }
 
     #[test]
+    fn save_migration_from_legacy_file() {
+        let root = temp_dir_path("migrate");
+        fs::create_dir_all(&root).unwrap();
+        let new_path = root.join("infinite-minesweeper").join("save.dat");
+        let legacy = root.join(LEGACY_FILE);
+        fs::write(&legacy, "123\n").unwrap();
+
+        let progress = load_with_migration(&new_path, std::slice::from_ref(&legacy));
+        assert_eq!(
+            progress,
+            Progress {
+                best: 123,
+                total_opened: 123,
+                selected_idx: 0,
+            }
+        );
+        assert!(new_path.exists());
+        assert_eq!(load_save_from(&new_path), progress);
+
+        // Existing new save wins; legacy file is never applied again.
+        fs::write(&legacy, "999\n").unwrap();
+        let again = load_with_migration(&new_path, std::slice::from_ref(&legacy));
+        assert_eq!(again, progress);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn best_ignores_exploded_mine() {
-        let path = temp_best_path("best");
+        let path = temp_save_path("best");
         let mut g = Game::with_progress_at(
             2024,
             Progress {
                 best: 0,
                 total_opened: 0,
-                selected: 0,
+                selected_idx: 0,
             },
             path.clone(),
         );
@@ -1673,10 +1792,10 @@ mod tests {
         assert_eq!(g.best, opened);
         assert_eq!(g.total_opened, opened);
         assert_eq!(g.best, g.revealed.len());
-        let saved = load_progress_from(&path);
+        let saved = load_save_from(&path);
         assert_eq!(saved.best, opened);
         assert_eq!(saved.total_opened, opened);
-        assert_eq!(saved.selected, g.selected);
+        assert_eq!(saved.selected_idx, g.selected_idx);
         let _ = fs::remove_file(&path);
     }
 
@@ -1685,36 +1804,118 @@ mod tests {
         assert_eq!(CHARACTERS[0].unlock, Unlock::Best(0));
         assert!(arts::is_unlocked(0, 0, 0));
 
-        assert!(!arts::is_unlocked(1, 49, 10_000));
-        assert!(arts::is_unlocked(1, 50, 0));
-        assert!(arts::is_unlocked(2, 150, 0));
-        assert!(arts::is_unlocked(3, 300, 0));
-        assert!(arts::is_unlocked(5, 600, 0));
+        assert!(!arts::is_unlocked(1, 249, 1_000_000));
+        assert!(arts::is_unlocked(1, 250, 0));
+        assert!(!arts::is_unlocked(2, 1_000_000, 2_499));
+        assert!(arts::is_unlocked(2, 0, 2_500));
+        assert!(!arts::is_unlocked(3, 749, 1_000_000));
+        assert!(arts::is_unlocked(3, 750, 0));
+        assert!(!arts::is_unlocked(4, 1_000_000, 9_999));
+        assert!(arts::is_unlocked(4, 0, 10_000));
+        assert!(!arts::is_unlocked(5, 1_499, 1_000_000));
+        assert!(arts::is_unlocked(5, 1_500, 0));
+        assert!(!arts::is_unlocked(6, 1_000_000, 29_999));
+        assert!(arts::is_unlocked(6, 0, 30_000));
+        assert!(!arts::is_unlocked(7, 2_999, 1_000_000));
+        assert!(arts::is_unlocked(7, 3_000, 0));
 
-        assert!(!arts::is_unlocked(4, 10_000, 499));
-        assert!(arts::is_unlocked(4, 0, 500));
-        assert!(arts::is_unlocked(6, 0, 1500));
-        assert!(arts::is_unlocked(7, 0, 3000));
-
-        assert_eq!(arts::unlocked_count(300, 500), 5);
+        assert_eq!(arts::unlocked_count(3_000, 30_000), 8);
+        assert_eq!(arts::unlocked_count(250, 2_500), 3);
         assert_eq!(
             arts::next_locked(0, 0).map(|(_, u, _)| u),
-            Some(Unlock::Best(50))
+            Some(Unlock::Best(250))
         );
+        assert_eq!(
+            arts::unlock_label(Unlock::Total(10_000)),
+            "всего открыто 10 000"
+        );
+        assert_eq!(arts::unlock_label(Unlock::Best(3_000)), "рекорд 3 000");
 
         let mut by_best = test_game(1, 0);
-        by_best.best = 300;
+        by_best.best = 750;
         by_best.total_opened = 0;
         by_best.check_unlocks();
         assert_eq!(by_best.new_unlock, Some(3));
-        assert_eq!(by_best.selected, 3);
+        assert_eq!(by_best.selected_idx, 0);
 
         let mut by_total = test_game(2, 0);
         by_total.best = 0;
-        by_total.total_opened = 500;
+        by_total.total_opened = 2_500;
         by_total.check_unlocks();
-        assert_eq!(by_total.new_unlock, Some(4));
-        assert_eq!(by_total.selected, 4);
+        assert_eq!(by_total.new_unlock, Some(2));
+        assert_eq!(by_total.selected_idx, 0);
+    }
+
+    #[test]
+    fn selected_character_is_fixed_and_locked_view_does_not_overwrite() {
+        let path = temp_save_path("selected");
+        let mut g = Game::with_progress_at(
+            1,
+            Progress {
+                best: 750,
+                total_opened: 0,
+                selected_idx: 0,
+            },
+            path.clone(),
+        );
+
+        // Scroll from Fox (0) to Kot (1), which is unlocked at best >= 250.
+        g.view_character(1);
+        assert_eq!(g.viewed_idx, 1);
+        assert_eq!(g.selected_idx, 1);
+        assert_eq!(load_save_from(&path).selected_idx, 1);
+
+        // Hvevo (2) requires total_opened >= 2500 and is still locked.
+        g.view_character(1);
+        assert_eq!(g.viewed_idx, 2);
+        assert!(!arts::is_unlocked(2, g.best, g.total_opened));
+        assert_eq!(g.selected_idx, 1);
+        assert_eq!(load_save_from(&path).selected_idx, 1);
+
+        // Restart restores the saved choice and starts viewing it.
+        let reloaded = Game::with_progress_at(2, load_save_from(&path), path.clone());
+        assert_eq!(reloaded.selected_idx, 1);
+        assert_eq!(reloaded.viewed_idx, 1);
+
+        // Next game over keeps the chosen character, not the locked slot.
+        g.finish_game_over();
+        assert_eq!(g.selected_idx, 1);
+        assert_eq!(g.viewed_idx, 1);
+        assert_eq!(load_save_from(&path).selected_idx, 1);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn new_unlock_notifies_without_overwriting_selected_character() {
+        let path = temp_save_path("new-unlock");
+        let mut g = Game::with_progress_at(
+            3,
+            Progress {
+                best: 249,
+                total_opened: 0,
+                selected_idx: 0,
+            },
+            path.clone(),
+        );
+
+        g.best = 250;
+        g.check_unlocks();
+        assert_eq!(g.new_unlock, Some(1));
+        assert_eq!(g.selected_idx, 0);
+
+        g.finish_game_over();
+        assert_eq!(g.selected_idx, 0);
+        assert_eq!(g.viewed_idx, 0);
+        assert_eq!(load_save_from(&path).selected_idx, 0);
+
+        // Player may choose the newly unlocked character manually.
+        g.view_character(1);
+        assert_eq!(g.viewed_idx, 1);
+        assert_eq!(g.selected_idx, 1);
+        assert_eq!(load_save_from(&path).selected_idx, 1);
+
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
