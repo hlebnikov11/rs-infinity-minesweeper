@@ -25,12 +25,32 @@ use std::{
 };
 
 const BEST_FILE: &str = ".infinite-minesweeper-best";
-const CELL_W: u16 = 3;
-const CELL_H: u16 = 1;
+const DEFAULT_SCALE: u8 = 2;
+const MIN_SCALE: u8 = 1;
+const MAX_SCALE: u8 = 4;
 const SCROLL_STEP: i32 = 3;
 const FAST_STEP: i32 = 5;
+const GAME_W: u16 = 96;
+const GAME_H: u16 = 38;
+const SPACES: &str = "        ";
 
-const NUM_GLYPHS: [&str; 8] = [" 1 ", " 2 ", " 3 ", " 4 ", " 5 ", " 6 ", " 7 ", " 8 "];
+const NUM_GLYPHS: [&str; 8] = ["1", "2", "3", "4", "5", "6", "7", "8"];
+
+fn cell_size(scale: u8) -> (u16, u16) {
+    let s = scale.clamp(MIN_SCALE, MAX_SCALE) as u16;
+    (2 * s, s)
+}
+
+fn game_area(area: Rect) -> Rect {
+    let w = GAME_W.min(area.width);
+    let h = GAME_H.min(area.height);
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
 
 fn best_path() -> PathBuf {
     let home = std::env::var("HOME")
@@ -75,14 +95,34 @@ const FOX: &str = r#"      /\___/\
        _(  )_
       (__| |__)"#;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Drag {
+    last_col: u16,
+    last_row: u16,
+    acc_x: i32,
+    acc_y: i32,
+}
+
+impl Drag {
+    fn new(column: u16, row: u16) -> Self {
+        Self {
+            last_col: column,
+            last_row: row,
+            acc_x: 0,
+            acc_y: 0,
+        }
+    }
+}
+
 struct Game {
     seed: u64,
+    scale: u8,
     camera: (i32, i32),
     revealed: HashSet<(i32, i32)>,
     flagged: HashSet<(i32, i32)>,
     safe_zone: Option<(i32, i32)>,
     exploded: Option<(i32, i32)>,
-    dragging: Option<(u16, u16, (i32, i32))>,
+    dragging: Option<Drag>,
     game_over: bool,
     popup_visible: bool,
     board_inner: Rect,
@@ -102,6 +142,7 @@ impl Game {
     fn with_seed_at(seed: u64, best: usize, best_path: PathBuf) -> Self {
         Self {
             seed,
+            scale: DEFAULT_SCALE,
             camera: (0, 0),
             revealed: HashSet::new(),
             flagged: HashSet::new(),
@@ -133,10 +174,8 @@ impl Game {
         let mut count = 0;
         for dy in -1..=1 {
             for dx in -1..=1 {
-                if dx != 0 || dy != 0 {
-                    if self.is_mine(x.wrapping_add(dx), y.wrapping_add(dy)) {
-                        count += 1;
-                    }
+                if (dx != 0 || dy != 0) && self.is_mine(x.wrapping_add(dx), y.wrapping_add(dy)) {
+                    count += 1;
                 }
             }
         }
@@ -252,13 +291,73 @@ impl Game {
         (mines, flags, closed)
     }
 
+    fn visible_center(&self) -> (i32, i32) {
+        let (cell_w, cell_h) = cell_size(self.scale);
+        let cols = (self.board_inner.width / cell_w) as i32;
+        let rows = (self.board_inner.height / cell_h) as i32;
+        (
+            self.camera.0.wrapping_add(cols / 2),
+            self.camera.1.wrapping_add(rows / 2),
+        )
+    }
+
+    fn set_scale_centered(&mut self, scale: u8) {
+        let scale = scale.clamp(MIN_SCALE, MAX_SCALE);
+        if scale == self.scale {
+            return;
+        }
+        let center = self.visible_center();
+        self.scale = scale;
+        let (cell_w, cell_h) = cell_size(self.scale);
+        let cols = (self.board_inner.width / cell_w) as i32;
+        let rows = (self.board_inner.height / cell_h) as i32;
+        self.camera = (
+            center.0.wrapping_sub(cols / 2),
+            center.1.wrapping_sub(rows / 2),
+        );
+    }
+
+    fn zoom_in(&mut self) {
+        if self.scale < MAX_SCALE {
+            self.set_scale_centered(self.scale + 1);
+        }
+    }
+
+    fn zoom_out(&mut self) {
+        if self.scale > MIN_SCALE {
+            self.set_scale_centered(self.scale - 1);
+        }
+    }
+
     fn recenter(&mut self, target: (i32, i32)) {
-        let cols = (self.board_inner.width / CELL_W) as i32;
-        let rows = (self.board_inner.height / CELL_H) as i32;
+        let (cell_w, cell_h) = cell_size(self.scale);
+        let cols = (self.board_inner.width / cell_w) as i32;
+        let rows = (self.board_inner.height / cell_h) as i32;
         self.camera = (
             target.0.wrapping_sub(cols / 2),
             target.1.wrapping_sub(rows / 2),
         );
+    }
+
+    fn apply_drag(&mut self, column: u16, row: u16) {
+        let (cell_w, cell_h) = cell_size(self.scale);
+        let (cw, ch) = (cell_w as i32, cell_h as i32);
+        if let Some(drag) = self.dragging.as_mut() {
+            drag.acc_x = drag
+                .acc_x
+                .wrapping_add(drag.last_col as i32 - column as i32);
+            drag.acc_y = drag.acc_y.wrapping_add(drag.last_row as i32 - row as i32);
+            drag.last_col = column;
+            drag.last_row = row;
+
+            let step_x = drag.acc_x / cw;
+            let step_y = drag.acc_y / ch;
+            drag.acc_x -= step_x * cw;
+            drag.acc_y -= step_y * ch;
+
+            self.camera.0 = self.camera.0.wrapping_add(step_x);
+            self.camera.1 = self.camera.1.wrapping_add(step_y);
+        }
     }
 }
 
@@ -309,20 +408,33 @@ fn normalize_key_code(code: KeyCode) -> KeyCode {
     }
 }
 
-fn get_cell_display(
+fn get_cell_view(
     game: &Game,
     x: i32,
     y: i32,
     is_hover: bool,
     chord_hint: Option<bool>,
-) -> (&'static str, Style) {
+) -> (Option<&'static str>, Style) {
+    let parity = (x as i64 + y as i64).rem_euclid(2) == 1;
     let is_revealed = game.revealed.contains(&(x, y));
     let is_flagged = game.flagged.contains(&(x, y));
     let is_mine = game.is_mine(x, y);
 
-    let mut style = Style::default();
+    let bg = if is_revealed {
+        if parity {
+            Color::Indexed(235)
+        } else {
+            Color::Indexed(234)
+        }
+    } else if parity {
+        Color::Indexed(240)
+    } else {
+        Color::Indexed(238)
+    };
+
+    let mut style = Style::default().bg(bg);
     if is_hover {
-        style = style.bg(Color::Indexed(238));
+        style = style.bg(Color::Indexed(244));
     }
     if let Some(ok) = chord_hint {
         style = style.bg(if ok {
@@ -334,7 +446,7 @@ fn get_cell_display(
 
     if game.exploded == Some((x, y)) {
         return (
-            " ● ",
+            Some("●"),
             Style::default()
                 .fg(Color::White)
                 .bg(Color::Red)
@@ -344,18 +456,21 @@ fn get_cell_display(
 
     if is_flagged && !is_revealed {
         if game.game_over && !is_mine {
-            return (" ✕ ", style.fg(Color::Red).add_modifier(Modifier::BOLD));
+            return (Some("✕"), style.fg(Color::Red).add_modifier(Modifier::BOLD));
         }
-        return (" ⚑ ", style.fg(Color::Yellow).add_modifier(Modifier::BOLD));
+        return (
+            Some("⚑"),
+            style.fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        );
     }
 
     if is_revealed {
         if is_mine {
-            return (" ● ", style.fg(Color::Red).add_modifier(Modifier::BOLD));
+            return (Some("●"), style.fg(Color::Red).add_modifier(Modifier::BOLD));
         }
         let mines = game.count_mines(x, y);
         if mines == 0 {
-            return ("   ", style.fg(Color::DarkGray));
+            return (None, style);
         }
         let color = match mines {
             1 => Color::Blue,
@@ -368,30 +483,31 @@ fn get_cell_display(
             _ => Color::Gray,
         };
         let glyph = NUM_GLYPHS[(mines.clamp(1, 8) - 1) as usize];
-        return (glyph, style.fg(color).add_modifier(Modifier::BOLD));
+        return (Some(glyph), style.fg(color).add_modifier(Modifier::BOLD));
     }
 
     if game.game_over && is_mine {
-        return (" ● ", style.fg(Color::Red).add_modifier(Modifier::BOLD));
+        return (Some("●"), style.fg(Color::Red).add_modifier(Modifier::BOLD));
     }
 
-    (" ░ ", style.fg(Color::DarkGray))
+    (None, style)
 }
 
 fn cell_at(game: &Game, column: u16, row: u16) -> Option<(i32, i32)> {
+    let (cell_w, cell_h) = cell_size(game.scale);
     let inner = game.board_inner;
     let ix = column as i32 - inner.x as i32;
     let iy = row as i32 - inner.y as i32;
     if ix < 0 || iy < 0 {
         return None;
     }
-    let usable_w = (inner.width / CELL_W) * CELL_W;
-    let usable_h = (inner.height / CELL_H) * CELL_H;
+    let usable_w = (inner.width / cell_w) * cell_w;
+    let usable_h = (inner.height / cell_h) * cell_h;
     if ix >= usable_w as i32 || iy >= usable_h as i32 {
         return None;
     }
-    let gx = game.camera.0.wrapping_add(ix / CELL_W as i32);
-    let gy = game.camera.1.wrapping_add(iy / CELL_H as i32);
+    let gx = game.camera.0.wrapping_add(ix / cell_w as i32);
+    let gy = game.camera.1.wrapping_add(iy / cell_h as i32);
     Some((gx, gy))
 }
 
@@ -410,6 +526,14 @@ fn handle_key(game: &mut Game, key: KeyEvent) -> bool {
         KeyCode::Char('r') => {
             save_best_to(&game.best_path, game.best);
             *game = Game::new();
+            false
+        }
+        KeyCode::Char('+') | KeyCode::Char('=') => {
+            game.zoom_in();
+            false
+        }
+        KeyCode::Char('-') | KeyCode::Char('_') => {
+            game.zoom_out();
             false
         }
         KeyCode::Tab | KeyCode::Char(' ') if game.game_over => {
@@ -486,7 +610,7 @@ fn handle_mouse(game: &mut Game, me: MouseEvent) {
             return;
         }
         MouseEventKind::Down(MouseButton::Middle) => {
-            game.dragging = Some((me.column, me.row, game.camera));
+            game.dragging = Some(Drag::new(me.column, me.row));
             game.pressed = None;
             return;
         }
@@ -495,14 +619,7 @@ fn handle_mouse(game: &mut Game, me: MouseEvent) {
             return;
         }
         MouseEventKind::Drag(MouseButton::Middle) => {
-            if let Some((sx, sy, cam)) = game.dragging {
-                let dx = sx as i32 - me.column as i32;
-                let dy = sy as i32 - me.row as i32;
-                game.camera = (
-                    cam.0.wrapping_add(dx / CELL_W as i32),
-                    cam.1.wrapping_add(dy / CELL_H as i32),
-                );
-            }
+            game.apply_drag(me.column, me.row);
             game.hover = cell_at(game, me.column, me.row);
             return;
         }
@@ -548,7 +665,7 @@ fn handle_mouse(game: &mut Game, me: MouseEvent) {
 }
 
 fn draw_ui(f: &mut Frame, game: &mut Game) {
-    let area = f.area();
+    let area = game_area(f.area());
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -617,24 +734,47 @@ fn draw_ui(f: &mut Frame, game: &mut Game) {
         None
     };
 
-    let cols = inner.width / CELL_W;
-    let rows = inner.height / CELL_H;
-    let mut lines = Vec::with_capacity(rows as usize);
-    for y in 0..rows {
-        let mut spans = Vec::with_capacity(cols as usize);
-        let gy = game.camera.1.wrapping_add(y as i32);
-        for x in 0..cols {
-            let gx = game.camera.0.wrapping_add(x as i32);
+    let (cell_w, cell_h) = cell_size(game.scale);
+    let cols = inner.width / cell_w;
+    let rows = inner.height / cell_h;
+    let glyph_row = if cell_h <= 2 { 0 } else { cell_h / 2 };
+    let left_pad = (cell_w as usize - 1) / 2;
+    let right_pad = cell_w as usize - 1 - left_pad;
+
+    let mut lines = Vec::with_capacity((rows * cell_h) as usize);
+    for cy in 0..rows {
+        let gy = game.camera.1.wrapping_add(cy as i32);
+        let mut views = Vec::with_capacity(cols as usize);
+        for cx in 0..cols {
+            let gx = game.camera.0.wrapping_add(cx as i32);
             let is_hover = game.hover == Some((gx, gy));
             let hint = if chord_cells.contains(&(gx, gy)) {
                 chord_ok
             } else {
                 None
             };
-            let (text, style) = get_cell_display(game, gx, gy, is_hover, hint);
-            spans.push(Span::styled(text, style));
+            views.push(get_cell_view(game, gx, gy, is_hover, hint));
         }
-        lines.push(Line::from(spans));
+
+        for sy in 0..cell_h {
+            let mut spans = Vec::with_capacity(cols as usize);
+            for &(glyph, style) in &views {
+                let glyph = if sy == glyph_row { glyph } else { None };
+                match glyph {
+                    Some(g) => {
+                        if left_pad > 0 {
+                            spans.push(Span::styled(&SPACES[..left_pad], style));
+                        }
+                        spans.push(Span::styled(g, style));
+                        if right_pad > 0 {
+                            spans.push(Span::styled(&SPACES[..right_pad], style));
+                        }
+                    }
+                    None => spans.push(Span::styled(&SPACES[..cell_w as usize], style)),
+                }
+            }
+            lines.push(Line::from(spans));
+        }
     }
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
 
@@ -697,7 +837,7 @@ fn draw_ui(f: &mut Frame, game: &mut Game) {
     }
 
     let help = Paragraph::new(
-        " WASD/arrows: камера | ЛКМ: открыть/аккорд | ПКМ: флаг/аккорд | СКМ: drag | r: рестарт | q: выход ",
+        " WASD: камера | ЛКМ: открыть/аккорд | ПКМ: флаг | СКМ: drag | +/-: зум | r: рестарт | q: выход ",
     )
     .style(Style::default().fg(Color::DarkGray));
     f.render_widget(help, chunks[2]);
@@ -924,7 +1064,6 @@ mod tests {
             .filter(|&(nx, ny)| !g.is_mine(nx, ny))
             .collect();
 
-        // Fewer flags than mines: chord does nothing.
         g.revealed.clear();
         g.revealed.insert((x, y));
         g.flagged.clear();
@@ -936,7 +1075,6 @@ mod tests {
             assert!(!g.revealed.contains(&s));
         }
 
-        // More flags than mines: chord does nothing.
         g.flagged.clear();
         for &m in &mine_neighbors {
             g.flagged.insert(m);
@@ -951,7 +1089,6 @@ mod tests {
             }
         }
 
-        // Exact flag count: all unflagged safe neighbors open.
         g.revealed.clear();
         g.revealed.insert((x, y));
         g.flagged.clear();
@@ -1020,5 +1157,99 @@ mod tests {
         assert_eq!(g.best, g.revealed.len());
         assert_eq!(load_best_from(&path), opened);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cell_at_maps_coordinates_for_all_scales() {
+        for scale in MIN_SCALE..=MAX_SCALE {
+            let (cell_w, cell_h) = cell_size(scale);
+            let mut g = test_game(1, 0);
+            g.scale = scale;
+            g.camera = (3, -2);
+            let inner = Rect::new(10, 5, cell_w * 4 - 1, cell_h * 3 - 1);
+            g.board_inner = inner;
+
+            assert_eq!(cell_at(&g, inner.x, inner.y), Some((3, -2)));
+            let col2_x = inner.x + cell_w * 2 + (cell_w - 1);
+            let row1_y = inner.y + cell_h + (cell_h - 1);
+            assert_eq!(cell_at(&g, col2_x, row1_y), Some((5, -1)));
+
+            // Partial trailing cells on the right/bottom are rejected.
+            assert_eq!(cell_at(&g, inner.x + cell_w * 3, inner.y), None);
+            assert_eq!(cell_at(&g, inner.x, inner.y + cell_h * 2), None);
+            // Outside the board inner area is rejected.
+            assert_eq!(cell_at(&g, inner.x - 1, inner.y), None);
+            assert_eq!(cell_at(&g, inner.x, inner.y - 1), None);
+        }
+    }
+
+    #[test]
+    fn zoom_keeps_visible_center_and_clamps() {
+        let mut g = test_game(5, 0);
+        g.board_inner = Rect::new(0, 0, 90, 30);
+        g.scale = 2;
+        g.camera = (10, -4);
+        let center = g.visible_center();
+
+        g.zoom_in();
+        assert_eq!(g.scale, 3);
+        assert_eq!(g.visible_center(), center);
+        g.zoom_in();
+        assert_eq!(g.scale, 4);
+        assert_eq!(g.visible_center(), center);
+        let cam_at_max = g.camera;
+        g.zoom_in();
+        assert_eq!(g.scale, 4);
+        assert_eq!(g.camera, cam_at_max);
+
+        g.zoom_out();
+        assert_eq!(g.scale, 3);
+        assert_eq!(g.visible_center(), center);
+        g.zoom_out();
+        assert_eq!(g.scale, 2);
+        assert_eq!(g.visible_center(), center);
+        g.zoom_out();
+        assert_eq!(g.scale, 1);
+        assert_eq!(g.visible_center(), center);
+        let cam_at_min = g.camera;
+        g.zoom_out();
+        assert_eq!(g.scale, 1);
+        assert_eq!(g.camera, cam_at_min);
+    }
+
+    #[test]
+    fn drag_accumulates_delta_across_scales() {
+        for scale in MIN_SCALE..=MAX_SCALE {
+            let (cell_w, cell_h) = cell_size(scale);
+            let mut g = test_game(1, 0);
+            g.scale = scale;
+            g.camera = (0, 0);
+            g.dragging = Some(Drag::new(100, 50));
+
+            // Less than one cell: camera must not move yet.
+            g.apply_drag(100 + cell_w / 2, 50 + cell_h / 2);
+            assert_eq!(g.camera, (0, 0), "scale {}", scale);
+
+            // Finish the first cell in several small mouse events.
+            for step in 1..=(cell_w - cell_w / 2) {
+                g.apply_drag(100 + cell_w / 2 + step, 50 + cell_h / 2);
+            }
+            for step in 1..=(cell_h - cell_h / 2) {
+                g.apply_drag(100 + cell_w, 50 + cell_h / 2 + step);
+            }
+            assert_eq!(g.camera, (-1, -1), "scale {}", scale);
+
+            // One more full cell moves the camera by exactly one cell.
+            g.apply_drag(100 + cell_w * 2, 50 + cell_h * 2);
+            assert_eq!(g.camera, (-2, -2), "scale {}", scale);
+
+            let drag = g.dragging.unwrap();
+            assert_eq!(
+                (drag.last_col, drag.last_row),
+                (100 + cell_w * 2, 50 + cell_h * 2)
+            );
+            assert!(drag.acc_x.abs() < cell_w as i32);
+            assert!(drag.acc_y.abs() < cell_h as i32);
+        }
     }
 }
