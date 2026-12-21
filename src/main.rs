@@ -140,6 +140,7 @@ struct Game {
     seed: u64,
     scale: u8,
     camera: (i32, i32),
+    generated: HashSet<(i32, i32)>,
     revealed: HashSet<(i32, i32)>,
     flagged: HashSet<(i32, i32)>,
     safe_zone: Option<(i32, i32)>,
@@ -147,6 +148,7 @@ struct Game {
     dragging: Option<Drag>,
     game_over: bool,
     popup_visible: bool,
+    needs_center: bool,
     board_inner: Rect,
     hover: Option<(i32, i32)>,
     pressed: Option<(i32, i32, MouseButton)>,
@@ -158,6 +160,16 @@ struct Game {
     art_scroll: usize,
     art_max_scroll: usize,
     best_path: PathBuf,
+}
+
+fn starting_generated() -> HashSet<(i32, i32)> {
+    let mut generated = HashSet::new();
+    for y in -3..=3 {
+        for x in -3..=3 {
+            generated.insert((x, y));
+        }
+    }
+    generated
 }
 
 impl Game {
@@ -184,6 +196,7 @@ impl Game {
             seed,
             scale: DEFAULT_SCALE,
             camera: (0, 0),
+            generated: starting_generated(),
             revealed: HashSet::new(),
             flagged: HashSet::new(),
             safe_zone: None,
@@ -191,6 +204,7 @@ impl Game {
             dragging: None,
             game_over: false,
             popup_visible: false,
+            needs_center: true,
             board_inner: Rect::default(),
             hover: None,
             pressed: None,
@@ -286,8 +300,21 @@ impl Game {
         self.art_scroll = 0;
     }
 
+    fn generate_around(&mut self, cx: i32, cy: i32, radius: i32) {
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                self.generated
+                    .insert((cx.wrapping_add(dx), cy.wrapping_add(dy)));
+            }
+        }
+    }
+
     fn reveal(&mut self, x: i32, y: i32) {
-        if self.game_over || self.revealed.contains(&(x, y)) || self.flagged.contains(&(x, y)) {
+        if self.game_over
+            || !self.generated.contains(&(x, y))
+            || self.revealed.contains(&(x, y))
+            || self.flagged.contains(&(x, y))
+        {
             return;
         }
         if self.safe_zone.is_none() {
@@ -302,6 +329,7 @@ impl Game {
         let before = self.revealed.len();
         let mut queue = VecDeque::new();
         if self.revealed.insert((x, y)) {
+            self.generate_around(x, y, 2);
             queue.push_back((x, y));
         }
 
@@ -316,6 +344,7 @@ impl Game {
                     }
                     let (nx, ny) = (cx.wrapping_add(dx), cy.wrapping_add(dy));
                     if !self.flagged.contains(&(nx, ny)) && self.revealed.insert((nx, ny)) {
+                        self.generate_around(nx, ny, 2);
                         queue.push_back((nx, ny));
                     }
                 }
@@ -328,7 +357,7 @@ impl Game {
     }
 
     fn toggle_flag(&mut self, x: i32, y: i32) {
-        if self.game_over || self.revealed.contains(&(x, y)) {
+        if self.game_over || !self.generated.contains(&(x, y)) || self.revealed.contains(&(x, y)) {
             return;
         }
         if !self.flagged.remove(&(x, y)) {
@@ -337,7 +366,11 @@ impl Game {
     }
 
     fn chord(&mut self, x: i32, y: i32) {
-        if self.game_over || !self.revealed.contains(&(x, y)) || self.is_mine(x, y) {
+        if self.game_over
+            || !self.generated.contains(&(x, y))
+            || !self.revealed.contains(&(x, y))
+            || self.is_mine(x, y)
+        {
             return;
         }
         let mines = self.count_mines(x, y);
@@ -437,6 +470,13 @@ impl Game {
         );
     }
 
+    fn center_start_if_needed(&mut self) {
+        if self.needs_center && self.board_inner.width > 0 && self.board_inner.height > 0 {
+            self.recenter((0, 0));
+            self.needs_center = false;
+        }
+    }
+
     fn apply_drag(&mut self, column: u16, row: u16) {
         let (cell_w, cell_h) = cell_size(self.scale);
         let (cw, ch) = (cell_w as i32, cell_h as i32);
@@ -513,6 +553,9 @@ fn get_cell_view(
     is_hover: bool,
     chord_hint: Option<bool>,
 ) -> (Option<&'static str>, char, Style) {
+    if !game.generated.contains(&(x, y)) {
+        return (None, ' ', Style::default());
+    }
     let parity = (x as i64 + y as i64).rem_euclid(2) == 1;
     let is_revealed = game.revealed.contains(&(x, y));
     let is_flagged = game.flagged.contains(&(x, y));
@@ -615,6 +658,10 @@ fn cell_at(game: &Game, column: u16, row: u16) -> Option<(i32, i32)> {
     Some((gx, gy))
 }
 
+fn generated_cell_at(game: &Game, column: u16, row: u16) -> Option<(i32, i32)> {
+    cell_at(game, column, row).filter(|&(gx, gy)| game.generated.contains(&(gx, gy)))
+}
+
 fn handle_key(game: &mut Game, key: KeyEvent) -> bool {
     if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
         return false;
@@ -701,7 +748,7 @@ fn release_press(game: &mut Game, button: MouseButton, cell: Option<(i32, i32)>)
 }
 
 fn handle_mouse(game: &mut Game, me: MouseEvent) {
-    let cell = cell_at(game, me.column, me.row);
+    let cell = generated_cell_at(game, me.column, me.row);
     game.hover = cell;
 
     match me.kind {
@@ -713,7 +760,7 @@ fn handle_mouse(game: &mut Game, me: MouseEvent) {
             } else {
                 game.camera.1 = game.camera.1.wrapping_sub(SCROLL_STEP);
             }
-            game.hover = cell_at(game, me.column, me.row);
+            game.hover = generated_cell_at(game, me.column, me.row);
             return;
         }
         MouseEventKind::ScrollDown => {
@@ -724,17 +771,17 @@ fn handle_mouse(game: &mut Game, me: MouseEvent) {
             } else {
                 game.camera.1 = game.camera.1.wrapping_add(SCROLL_STEP);
             }
-            game.hover = cell_at(game, me.column, me.row);
+            game.hover = generated_cell_at(game, me.column, me.row);
             return;
         }
         MouseEventKind::ScrollLeft => {
             game.camera.0 = game.camera.0.wrapping_sub(SCROLL_STEP);
-            game.hover = cell_at(game, me.column, me.row);
+            game.hover = generated_cell_at(game, me.column, me.row);
             return;
         }
         MouseEventKind::ScrollRight => {
             game.camera.0 = game.camera.0.wrapping_add(SCROLL_STEP);
-            game.hover = cell_at(game, me.column, me.row);
+            game.hover = generated_cell_at(game, me.column, me.row);
             return;
         }
         MouseEventKind::Down(MouseButton::Middle) => {
@@ -748,7 +795,7 @@ fn handle_mouse(game: &mut Game, me: MouseEvent) {
         }
         MouseEventKind::Drag(MouseButton::Middle) => {
             game.apply_drag(me.column, me.row);
-            game.hover = cell_at(game, me.column, me.row);
+            game.hover = generated_cell_at(game, me.column, me.row);
             return;
         }
         _ => {}
@@ -844,6 +891,7 @@ fn draw_ui(f: &mut Frame, game: &mut Game) {
         .border_style(Style::default().fg(Color::DarkGray));
     let inner = block.inner(chunks[1]);
     game.board_inner = inner;
+    game.center_start_if_needed();
     f.render_widget(block, chunks[1]);
 
     let chord_cells: HashSet<(i32, i32)> = if let Some((px, py, _)) = game.pressed {
@@ -1282,14 +1330,14 @@ mod tests {
     }
 
     fn find_zero_cell(game: &Game) -> (i32, i32) {
-        for y in -100..100 {
-            for x in -100..100 {
-                if !game.is_mine(x, y) && game.count_mines(x, y) == 0 {
-                    return (x, y);
-                }
+        let mut cells: Vec<(i32, i32)> = game.generated.iter().copied().collect();
+        cells.sort_unstable();
+        for (x, y) in cells {
+            if !game.is_mine(x, y) && game.count_mines(x, y) == 0 {
+                return (x, y);
             }
         }
-        panic!("no zero cell found");
+        panic!("no zero cell found in generated area");
     }
 
     #[test]
@@ -1314,19 +1362,63 @@ mod tests {
     fn safe_zone_protects_first_click_area() {
         let mut g = test_game(0x1234_5678, 0);
         assert_eq!(g.safe_zone, None);
-        g.reveal(10, 20);
-        assert_eq!(g.safe_zone, Some((10, 20)));
+        g.reveal(1, 1);
+        assert_eq!(g.safe_zone, Some((1, 1)));
         for dy in -1..=1 {
             for dx in -1..=1 {
                 assert!(
-                    !g.is_mine(10 + dx, 20 + dy),
+                    !g.is_mine(1 + dx, 1 + dy),
                     "safe cell ({}, {}) must not be a mine",
-                    10 + dx,
-                    20 + dy
+                    1 + dx,
+                    1 + dy
                 );
             }
         }
-        assert!(g.revealed.contains(&(10, 20)));
+        assert!(g.revealed.contains(&(1, 1)));
+    }
+
+    #[test]
+    fn starting_island_and_void_interactions() {
+        let mut g = test_game(1, 0);
+        assert_eq!(g.generated.len(), 49);
+        for y in -3..=3 {
+            for x in -3..=3 {
+                assert!(g.generated.contains(&(x, y)));
+            }
+        }
+        assert!(!g.generated.contains(&(4, 0)));
+        assert!(!g.generated.contains(&(0, 4)));
+        assert!(!g.generated.contains(&(-4, 0)));
+
+        // Clicking/flagging void cells is ignored.
+        g.reveal(4, 0);
+        assert!(g.safe_zone.is_none());
+        assert!(g.revealed.is_empty());
+        assert!(!g.game_over);
+        g.toggle_flag(4, 0);
+        assert!(g.flagged.is_empty());
+
+        // Mouse mapping ignores void cells but still maps generated ones.
+        g.scale = 2; // 2x1 cells
+        g.camera = (0, 0);
+        g.board_inner = Rect::new(0, 0, 100, 100);
+        assert_eq!(generated_cell_at(&g, 0, 0), Some((0, 0)));
+        assert_eq!(generated_cell_at(&g, 4 * 2, 0), None);
+    }
+
+    #[test]
+    fn start_centers_camera_once() {
+        let mut g = test_game(1, 0);
+        assert!(g.needs_center);
+        g.scale = 2; // 2x1 cells
+        g.board_inner = Rect::new(0, 0, 80, 30);
+        g.center_start_if_needed();
+        assert!(!g.needs_center);
+        assert_eq!(g.camera, (-20, -15));
+
+        g.camera = (1, 2);
+        g.center_start_if_needed();
+        assert_eq!(g.camera, (1, 2));
     }
 
     #[test]
@@ -1372,6 +1464,35 @@ mod tests {
 
         for &(rx, ry) in &g.revealed {
             assert!(!g.is_mine(rx, ry), "flood fill must never reveal a mine");
+
+            // Radius-2 generated border around every revealed cell.
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    assert!(
+                        g.generated.contains(&(rx + dx, ry + dy)),
+                        "generated must include radius 2 around ({}, {})",
+                        rx,
+                        ry
+                    );
+                }
+            }
+
+            // All 8 neighbors are generated and count_mines matches them exactly.
+            let mut manual = 0;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let n = (rx + dx, ry + dy);
+                    assert!(g.generated.contains(&n));
+                    if g.is_mine(n.0, n.1) {
+                        manual += 1;
+                    }
+                }
+            }
+            assert_eq!(g.count_mines(rx, ry), manual);
+
             if g.count_mines(rx, ry) == 0 {
                 for dy in -1..=1 {
                     for dx in -1..=1 {
@@ -1386,6 +1507,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reveal_at_starting_island_edge_expands_outward() {
+        let mut g = test_game(11, 0);
+        g.reveal(3, 3);
+        assert_eq!(g.safe_zone, Some((3, 3)));
+        assert!(g.revealed.contains(&(3, 3)));
+        assert!(g.generated.contains(&(5, 5)));
+        assert!(g.generated.contains(&(1, 1)));
     }
 
     #[test]
@@ -1419,6 +1550,11 @@ mod tests {
             }
         }
         let (x, y) = found.expect("no suitable chord cell");
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                g.generated.insert((x + dx, y + dy));
+            }
+        }
 
         let neighbors: Vec<(i32, i32)> = (-1..=1)
             .flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy)))
@@ -1516,33 +1652,28 @@ mod tests {
         );
         g.safe_zone = Some((500, 500));
 
-        let mut safe_cell = None;
-        'find_safe: for y in -200..200 {
-            for x in -200..200 {
-                if !g.is_mine(x, y) {
-                    safe_cell = Some((x, y));
-                    break 'find_safe;
-                }
-            }
-        }
-        let (sx, sy) = safe_cell.expect("no safe cell found");
+        let mut cells: Vec<(i32, i32)> = g.generated.iter().copied().collect();
+        cells.sort_unstable();
+        let (sx, sy) = cells
+            .iter()
+            .copied()
+            .find(|&(x, y)| !g.is_mine(x, y))
+            .expect("no safe cell in starting island");
         g.reveal(sx, sy);
         let opened = g.revealed.len();
         assert!(opened >= 1);
         assert_eq!(g.best, opened);
         assert_eq!(g.total_opened, opened);
 
-        let mut mine = None;
-        'find_mine: for y in -200..200 {
-            for x in -200..200 {
-                if g.is_mine(x, y) && !g.flagged.contains(&(x, y)) && !g.revealed.contains(&(x, y))
-                {
-                    mine = Some((x, y));
-                    break 'find_mine;
-                }
-            }
-        }
-        let (mx, my) = mine.expect("no mine found");
+        let mut cells: Vec<(i32, i32)> = g.generated.iter().copied().collect();
+        cells.sort_unstable();
+        let (mx, my) = cells
+            .iter()
+            .copied()
+            .find(|&(x, y)| {
+                g.is_mine(x, y) && !g.flagged.contains(&(x, y)) && !g.revealed.contains(&(x, y))
+            })
+            .expect("no mine in generated area");
         g.reveal(mx, my);
 
         assert!(g.game_over);
