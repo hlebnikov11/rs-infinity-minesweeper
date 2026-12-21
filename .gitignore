@@ -1,0 +1,4 @@
+/target/
+.infinite-minesweeper-best
+save.dat
+*.save
