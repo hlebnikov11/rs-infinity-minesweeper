@@ -1,5 +1,6 @@
 // src/main.rs
 mod arts;
+mod net;
 
 use arts::CHARACTERS;
 use crossterm::{
@@ -11,6 +12,7 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use net::{MatchConfig, NetConn, NetMode, NetMsg};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -21,10 +23,12 @@ use ratatui::{
 };
 use std::{
     collections::{HashSet, VecDeque},
-    fs, io,
+    fs,
+    io::{self, Read},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -218,6 +222,7 @@ struct Game {
     needs_center: bool,
     board_inner: Rect,
     hover: Option<(i32, i32)>,
+    peer_cursor: Option<(i32, i32)>,
     pressed: Option<(i32, i32, MouseButton)>,
     best: usize,
     total_opened: usize,
@@ -228,13 +233,38 @@ struct Game {
     art_scroll: usize,
     art_max_scroll: usize,
     save_path: PathBuf,
+    density: u8,
+    hard_mode: bool,
+    finite: Option<(u16, u16)>,
+    time_limit: u32,
+    started_at: Option<Instant>,
+    track_progress: bool,
+    peer_progress: Option<(usize, usize)>,
+    net_note: Option<String>,
 }
 
-fn starting_generated() -> HashSet<(i32, i32)> {
+fn finite_bounds(finite: Option<(u16, u16)>) -> Option<(i32, i32, i32, i32)> {
+    let (w, h) = finite?;
+    let w = w.max(1) as i32;
+    let h = h.max(1) as i32;
+    let x0 = -(w / 2);
+    let y0 = -(h / 2);
+    Some((x0, y0, x0 + w, y0 + h))
+}
+
+fn initial_generated(finite: Option<(u16, u16)>) -> HashSet<(i32, i32)> {
     let mut generated = HashSet::new();
-    for y in -1..=1 {
-        for x in -1..=1 {
-            generated.insert((x, y));
+    if let Some((x0, y0, x1, y1)) = finite_bounds(finite) {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                generated.insert((x, y));
+            }
+        }
+    } else {
+        for y in -1..=1 {
+            for x in -1..=1 {
+                generated.insert((x, y));
+            }
         }
     }
     generated
@@ -264,7 +294,7 @@ impl Game {
             seed,
             scale: DEFAULT_SCALE,
             camera: (0, 0),
-            generated: starting_generated(),
+            generated: initial_generated(None),
             revealed: HashSet::new(),
             flagged: HashSet::new(),
             safe_zone: None,
@@ -275,6 +305,7 @@ impl Game {
             needs_center: true,
             board_inner: Rect::default(),
             hover: None,
+            peer_cursor: None,
             pressed: None,
             best: progress.best,
             total_opened: progress.total_opened,
@@ -285,6 +316,72 @@ impl Game {
             art_scroll: 0,
             art_max_scroll: 0,
             save_path,
+            density: 15,
+            hard_mode: false,
+            finite: None,
+            time_limit: 0,
+            started_at: None,
+            track_progress: true,
+            peer_progress: None,
+            net_note: None,
+        }
+    }
+
+    fn with_match_config(
+        seed: u64,
+        progress: Progress,
+        save_path: PathBuf,
+        config: &MatchConfig,
+    ) -> Self {
+        let mut game = Self::with_progress_at(seed, progress, save_path);
+        game.track_progress = false;
+        game.apply_match_config(config);
+        game
+    }
+
+    fn apply_match_config(&mut self, config: &MatchConfig) {
+        self.seed = config.seed;
+        self.density = config.density.clamp(5, 40);
+        self.hard_mode = config.hard_mode;
+        self.finite = if config.infinite {
+            None
+        } else {
+            Some((config.width.max(4), config.height.max(4)))
+        };
+        self.time_limit = config.time_limit;
+        self.started_at = if config.time_limit > 0 {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        self.scale = DEFAULT_SCALE;
+        self.camera = (0, 0);
+        self.generated = initial_generated(self.finite);
+        self.revealed.clear();
+        self.flagged.clear();
+        self.safe_zone = None;
+        self.exploded = None;
+        self.dragging = None;
+        self.game_over = false;
+        self.popup_visible = false;
+        self.needs_center = true;
+        self.hover = None;
+        self.peer_cursor = None;
+        self.pressed = None;
+        self.new_unlock = None;
+        self.was_unlocked = (0..CHARACTERS.len())
+            .map(|i| arts::is_unlocked(i, self.best, self.total_opened))
+            .collect();
+        self.art_scroll = 0;
+        self.art_max_scroll = 0;
+        self.peer_progress = None;
+        self.net_note = None;
+    }
+
+    fn in_bounds(&self, x: i32, y: i32) -> bool {
+        match finite_bounds(self.finite) {
+            Some((x0, y0, x1, y1)) => x >= x0 && x < x1 && y >= y0 && y < y1,
+            None => true,
         }
     }
 
@@ -301,14 +398,20 @@ impl Game {
     }
 
     fn is_mine(&self, x: i32, y: i32) -> bool {
+        if !self.in_bounds(x, y) {
+            return false;
+        }
         if let Some(safe) = self.safe_zone {
-            if (x as i64 - safe.0 as i64).abs() <= 1 && (y as i64 - safe.1 as i64).abs() <= 1 {
+            let radius = if self.hard_mode { 0 } else { 1 };
+            if (x as i64 - safe.0 as i64).abs() <= radius
+                && (y as i64 - safe.1 as i64).abs() <= radius
+            {
                 return false;
             }
         }
         let key = ((x as u32 as u64) << 32) | (y as u32 as u64);
         let h = splitmix64(self.seed ^ splitmix64(key));
-        (h % 100) < 15
+        (h % 100) < self.density as u64
     }
 
     fn count_mines(&self, x: i32, y: i32) -> u8 {
@@ -355,7 +458,9 @@ impl Game {
         }
         self.viewed_idx = self.selected_idx;
         self.art_scroll = 0;
-        self.save_progress();
+        if self.track_progress {
+            self.save_progress();
+        }
     }
 
     fn view_character(&mut self, delta: isize) {
@@ -374,19 +479,22 @@ impl Game {
     fn generate_around(&mut self, cx: i32, cy: i32, radius: i32) {
         for dy in -radius..=radius {
             for dx in -radius..=radius {
-                self.generated
-                    .insert((cx.wrapping_add(dx), cy.wrapping_add(dy)));
+                let (nx, ny) = (cx.wrapping_add(dx), cy.wrapping_add(dy));
+                if self.in_bounds(nx, ny) {
+                    self.generated.insert((nx, ny));
+                }
             }
         }
     }
 
-    fn reveal(&mut self, x: i32, y: i32) {
+    fn reveal_collect(&mut self, x: i32, y: i32) -> Vec<(i32, i32)> {
+        let mut newly_revealed = Vec::new();
         if self.game_over
             || !self.generated.contains(&(x, y))
             || self.revealed.contains(&(x, y))
             || self.flagged.contains(&(x, y))
         {
-            return;
+            return newly_revealed;
         }
         if self.safe_zone.is_none() {
             self.safe_zone = Some((x, y));
@@ -394,14 +502,14 @@ impl Game {
         if self.is_mine(x, y) {
             self.exploded = Some((x, y));
             self.finish_game_over();
-            return;
+            return newly_revealed;
         }
 
-        let before = self.revealed.len();
         let mut queue = VecDeque::new();
         if self.revealed.insert((x, y)) {
             self.generate_around(x, y, 2);
             queue.push_back((x, y));
+            newly_revealed.push((x, y));
         }
 
         while let Some((cx, cy)) = queue.pop_front() {
@@ -414,17 +522,73 @@ impl Game {
                         continue;
                     }
                     let (nx, ny) = (cx.wrapping_add(dx), cy.wrapping_add(dy));
-                    if !self.flagged.contains(&(nx, ny)) && self.revealed.insert((nx, ny)) {
+                    if self.in_bounds(nx, ny)
+                        && !self.flagged.contains(&(nx, ny))
+                        && self.revealed.insert((nx, ny))
+                    {
                         self.generate_around(nx, ny, 2);
                         queue.push_back((nx, ny));
+                        newly_revealed.push((nx, ny));
                     }
                 }
             }
         }
-        let newly = self.revealed.len().saturating_sub(before);
-        self.total_opened = self.total_opened.saturating_add(newly);
-        self.update_best();
-        self.check_unlocks();
+        if self.track_progress {
+            let newly = newly_revealed.len();
+            self.total_opened = self.total_opened.saturating_add(newly);
+            self.update_best();
+            self.check_unlocks();
+        }
+        newly_revealed
+    }
+
+    fn reveal(&mut self, x: i32, y: i32) {
+        let _ = self.reveal_collect(x, y);
+    }
+
+    fn chord_collect(&mut self, x: i32, y: i32) -> Vec<(i32, i32)> {
+        let mut newly_revealed = Vec::new();
+        if self.game_over
+            || !self.generated.contains(&(x, y))
+            || !self.revealed.contains(&(x, y))
+            || self.is_mine(x, y)
+        {
+            return newly_revealed;
+        }
+        let mines = self.count_mines(x, y);
+        if mines == 0 {
+            return newly_revealed;
+        }
+
+        let mut flag_count = 0;
+        let mut neighbors = Vec::new();
+
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let (nx, ny) = (x.wrapping_add(dx), y.wrapping_add(dy));
+                if !self.in_bounds(nx, ny) {
+                    continue;
+                }
+                if self.flagged.contains(&(nx, ny)) {
+                    flag_count += 1;
+                } else if !self.revealed.contains(&(nx, ny)) {
+                    neighbors.push((nx, ny));
+                }
+            }
+        }
+
+        if flag_count == mines {
+            for (nx, ny) in neighbors {
+                if self.game_over {
+                    break;
+                }
+                newly_revealed.extend(self.reveal_collect(nx, ny));
+            }
+        }
+        newly_revealed
     }
 
     fn toggle_flag(&mut self, x: i32, y: i32) {
@@ -437,40 +601,7 @@ impl Game {
     }
 
     fn chord(&mut self, x: i32, y: i32) {
-        if self.game_over
-            || !self.generated.contains(&(x, y))
-            || !self.revealed.contains(&(x, y))
-            || self.is_mine(x, y)
-        {
-            return;
-        }
-        let mines = self.count_mines(x, y);
-        if mines == 0 {
-            return;
-        }
-
-        let mut flag_count = 0;
-        let mut neighbors = Vec::new();
-
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                if dx == 0 && dy == 0 {
-                    continue;
-                }
-                let (nx, ny) = (x.wrapping_add(dx), y.wrapping_add(dy));
-                if self.flagged.contains(&(nx, ny)) {
-                    flag_count += 1;
-                } else if !self.revealed.contains(&(nx, ny)) {
-                    neighbors.push((nx, ny));
-                }
-            }
-        }
-
-        if flag_count == mines {
-            for (nx, ny) in neighbors {
-                self.reveal(nx, ny);
-            }
-        }
+        let _ = self.chord_collect(x, y);
     }
 
     fn chord_neighbors(&self, x: i32, y: i32) -> (u8, u8, Vec<(i32, i32)>) {
@@ -483,6 +614,9 @@ impl Game {
                     continue;
                 }
                 let (nx, ny) = (x.wrapping_add(dx), y.wrapping_add(dy));
+                if !self.in_bounds(nx, ny) {
+                    continue;
+                }
                 if self.flagged.contains(&(nx, ny)) {
                     flags += 1;
                 } else if !self.revealed.contains(&(nx, ny)) {
@@ -491,6 +625,81 @@ impl Game {
             }
         }
         (mines, flags, closed)
+    }
+
+    fn apply_remote_safe_zone(&mut self, x: i32, y: i32) {
+        self.safe_zone = Some((x, y));
+    }
+
+    fn apply_remote_reveal(&mut self, x: i32, y: i32) {
+        if self.revealed.insert((x, y)) {
+            self.generate_around(x, y, 2);
+        }
+    }
+
+    fn apply_remote_set_flag(&mut self, x: i32, y: i32, flag: bool) {
+        if flag {
+            self.flagged.insert((x, y));
+        } else {
+            self.flagged.remove(&(x, y));
+        }
+    }
+
+    fn force_explode(&mut self, x: i32, y: i32, note: Option<String>) {
+        self.exploded = Some((x, y));
+        self.game_over = true;
+        self.popup_visible = true;
+        self.pressed = None;
+        self.art_scroll = 0;
+        self.net_note = note;
+    }
+
+    fn total_safe_cells(&self) -> Option<usize> {
+        let finite = self.finite?;
+        let (x0, y0, x1, y1) = finite_bounds(Some(finite))?;
+        let mut total = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if !self.is_mine(x, y) {
+                    total += 1;
+                }
+            }
+        }
+        Some(total)
+    }
+
+    fn progress_counts(&self) -> (usize, usize) {
+        (self.revealed.len(), self.total_safe_cells().unwrap_or(0))
+    }
+
+    fn is_complete(&self) -> bool {
+        self.safe_zone.is_some()
+            && self
+                .total_safe_cells()
+                .map(|total| self.revealed.len() >= total)
+                .unwrap_or(false)
+    }
+
+    fn elapsed_secs(&self) -> f64 {
+        self.started_at
+            .map(|at| at.elapsed().as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    fn time_expired(&self) -> bool {
+        self.time_limit > 0
+            && self
+                .started_at
+                .map(|at| at.elapsed().as_secs() >= self.time_limit as u64)
+                .unwrap_or(false)
+    }
+
+    fn remaining_secs(&self) -> Option<u64> {
+        if self.time_limit == 0 {
+            None
+        } else {
+            Some((self.time_limit as u64).saturating_sub(self.elapsed_secs().floor() as u64))
+        }
     }
 
     fn visible_center(&self) -> (i32, i32) {
@@ -635,6 +844,9 @@ fn get_cell_view(
     let mut style = Style::default();
     if is_hover {
         style = style.bg(Color::Indexed(237));
+    }
+    if game.peer_cursor == Some((x, y)) {
+        style = style.bg(Color::Indexed(54));
     }
     if let Some(ok) = chord_hint {
         style = style.bg(if ok {
@@ -921,7 +1133,7 @@ fn draw_ui(f: &mut Frame, game: &mut Game) {
         ])
         .split(area);
 
-    let status = Line::from(vec![
+    let mut status_spans = vec![
         Span::styled(" ⚑ ", Style::default().fg(Color::Yellow)),
         Span::styled(
             format!("{}", game.flagged.len()),
@@ -953,8 +1165,39 @@ fn draw_ui(f: &mut Frame, game: &mut Game) {
             format!("({}, {})", game.camera.0, game.camera.1),
             Style::default().fg(Color::Cyan),
         ),
-    ]);
-    f.render_widget(Paragraph::new(status), chunks[0]);
+    ];
+    if let Some((opened, total)) = game.peer_progress {
+        let percent = opened.saturating_mul(100).checked_div(total).unwrap_or(0);
+        status_spans.push(Span::raw("  "));
+        status_spans.push(Span::styled(
+            " Соперник: ",
+            Style::default().fg(Color::DarkGray),
+        ));
+        status_spans.push(Span::styled(
+            format!("{}% ({}/{})", percent, opened, total),
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(remaining) = game.remaining_secs() {
+        status_spans.push(Span::raw("  "));
+        status_spans.push(Span::styled(
+            " таймер: ",
+            Style::default().fg(Color::DarkGray),
+        ));
+        status_spans.push(Span::styled(
+            format!("{}с", remaining),
+            Style::default()
+                .fg(if remaining <= 10 {
+                    Color::Red
+                } else {
+                    Color::Yellow
+                })
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(status_spans)), chunks[0]);
 
     let block = Block::bordered()
         .title(" MINESWEEPER ")
@@ -1225,6 +1468,16 @@ fn render_game_over(f: &mut Frame, game: &mut Game, screen: Rect) {
         )));
     }
 
+    if let Some(note) = &game.net_note {
+        info.push(Line::from(Span::styled(
+            format!(" {}", note),
+            Style::default()
+                .fg(Color::Yellow)
+                .bg(POPUP_BG)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
     let stat_style = Style::default().fg(Color::DarkGray).bg(POPUP_BG);
     info.push(Line::from(Span::styled(
         format!(
@@ -1302,10 +1555,16 @@ fn render_game_over(f: &mut Frame, game: &mut Game, screen: Rect) {
     }
 
     info.push(Line::from(""));
-    info.push(Line::from(Span::styled(
-        " [Tab] поле   [r] рестарт   [q] выход",
-        stat_style,
-    )));
+    let controls = if game.net_note.is_some() {
+        if game.track_progress {
+            " [Tab] поле   [r] рестарт   [q] выход"
+        } else {
+            " [m] меню   [r] новый матч (хост)   [q] выход"
+        }
+    } else {
+        " [Tab] поле   [r] рестарт   [q] выход"
+    };
+    info.push(Line::from(Span::styled(controls, stat_style)));
 
     let right_para = Paragraph::new(Text::from(info))
         .style(bg_style)
@@ -1313,27 +1572,1243 @@ fn render_game_over(f: &mut Frame, game: &mut Game, screen: Rect) {
     f.render_widget(right_para, right_area);
 }
 
-fn run_app(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    game: &mut Game,
-) -> io::Result<()> {
-    let mut dirty = true;
-    loop {
-        if dirty {
-            terminal.draw(|f| draw_ui(f, game))?;
-            dirty = false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Screen {
+    Menu,
+    HostSetup,
+    JoinInput,
+    Lobby,
+    Playing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    Host,
+    Client,
+}
+
+const SIZES: [(u16, u16); 3] = [(16, 12), (24, 16), (32, 24)];
+const DENSITIES: [u8; 4] = [10, 15, 20, 25];
+const TIME_LIMITS: [u32; 3] = [0, 60, 120];
+
+struct HostOptions {
+    mode: NetMode,
+    field_idx: usize, // 0 = infinite, 1..=3 = SIZES[idx - 1]
+    density_idx: usize,
+    hard_mode: bool,
+    time_idx: usize,
+    focus: usize,
+}
+
+impl HostOptions {
+    fn new() -> Self {
+        Self {
+            mode: NetMode::Duel,
+            field_idx: 2,
+            density_idx: 1,
+            hard_mode: false,
+            time_idx: 0,
+            focus: 0,
+        }
+    }
+
+    fn adjust(&mut self, delta: isize) {
+        match self.focus {
+            0 => {
+                self.mode = if self.mode == NetMode::Duel {
+                    NetMode::Coop
+                } else {
+                    NetMode::Duel
+                };
+                if self.mode == NetMode::Duel && self.field_idx == 0 {
+                    self.field_idx = 2;
+                }
+            }
+            1 => {
+                if self.mode == NetMode::Duel {
+                    let cur = self.field_idx.max(1);
+                    self.field_idx = (((cur as isize - 1 + delta).rem_euclid(3)) + 1) as usize;
+                } else {
+                    self.field_idx = (self.field_idx as isize + delta).rem_euclid(4) as usize;
+                }
+            }
+            2 => {
+                self.density_idx = (self.density_idx as isize + delta)
+                    .rem_euclid(DENSITIES.len() as isize)
+                    as usize;
+            }
+            3 => {
+                if delta != 0 {
+                    self.hard_mode = !self.hard_mode;
+                }
+            }
+            4 => {
+                self.time_idx = (self.time_idx as isize + delta)
+                    .rem_euclid(TIME_LIMITS.len() as isize)
+                    as usize;
+            }
+            _ => {}
+        }
+    }
+
+    fn mode_label(&self) -> &'static str {
+        self.mode.title()
+    }
+
+    fn field_label(&self) -> String {
+        if self.mode == NetMode::Coop && self.field_idx == 0 {
+            "Бесконечное (островок)".to_string()
+        } else {
+            let idx = self.field_idx.max(1) - 1;
+            let (w, h) = SIZES[idx.min(SIZES.len() - 1)];
+            format!("{}×{}", w, h)
+        }
+    }
+
+    fn density_label(&self) -> String {
+        format!("{}%", DENSITIES[self.density_idx])
+    }
+
+    fn hard_label(&self) -> &'static str {
+        if self.hard_mode {
+            "Хард (без 3×3 безопасности)"
+        } else {
+            "Обычный"
+        }
+    }
+
+    fn time_label(&self) -> String {
+        let secs = TIME_LIMITS[self.time_idx];
+        if secs == 0 {
+            "без таймера".to_string()
+        } else {
+            format!("{} сек", secs)
+        }
+    }
+
+    fn config(&self, seed: u64) -> MatchConfig {
+        let idx = self.field_idx.max(1) - 1;
+        let (width, height) = if self.mode == NetMode::Coop && self.field_idx == 0 {
+            SIZES[1]
+        } else {
+            SIZES[idx.min(SIZES.len() - 1)]
+        };
+        MatchConfig {
+            seed,
+            mode: self.mode,
+            infinite: self.mode == NetMode::Coop && self.field_idx == 0,
+            width,
+            height,
+            density: DENSITIES[self.density_idx],
+            hard_mode: self.hard_mode,
+            time_limit: TIME_LIMITS[self.time_idx],
+        }
+    }
+}
+
+struct NetState {
+    role: Role,
+    config: MatchConfig,
+    conn: NetConn,
+    match_started: Instant,
+    finished: bool,
+    sent_lose: bool,
+    last_cursor_sent: Option<(i32, i32)>,
+    last_cursor_at: Option<Instant>,
+}
+
+impl NetState {
+    fn new(role: Role, config: MatchConfig, conn: NetConn) -> Self {
+        Self {
+            role,
+            config,
+            conn,
+            match_started: Instant::now(),
+            finished: false,
+            sent_lose: false,
+            last_cursor_sent: None,
+            last_cursor_at: None,
+        }
+    }
+
+    fn reset_match(&mut self, config: MatchConfig) {
+        self.config = config;
+        self.match_started = Instant::now();
+        self.finished = false;
+        self.sent_lose = false;
+        self.last_cursor_sent = None;
+        self.last_cursor_at = None;
+    }
+
+    fn send(&mut self, msg: NetMsg) {
+        self.conn.send(&msg);
+        self.conn.flush();
+    }
+}
+
+struct App {
+    screen: Screen,
+    menu_sel: usize,
+    host_opts: HostOptions,
+    host_config: Option<MatchConfig>,
+    listener: Option<TcpListener>,
+    listen_port: u16,
+    lan_ip: String,
+    join_input: String,
+    join_error: Option<String>,
+    game: Game,
+    net: Option<NetState>,
+    last_timer_tick: u64,
+}
+
+impl App {
+    fn new() -> Self {
+        Self {
+            screen: Screen::Menu,
+            menu_sel: 0,
+            host_opts: HostOptions::new(),
+            host_config: None,
+            listener: None,
+            listen_port: 0,
+            lan_ip: "127.0.0.1".to_string(),
+            join_input: String::new(),
+            join_error: None,
+            game: Game::new(),
+            net: None,
+            last_timer_tick: 0,
+        }
+    }
+
+    fn network_active(&self) -> bool {
+        self.listener.is_some() || self.net.is_some()
+    }
+
+    fn close_connection(&mut self) {
+        if let Some(net) = self.net.as_mut() {
+            net.conn.close();
+        }
+    }
+
+    fn leave_to_menu(&mut self) {
+        self.close_connection();
+        self.net = None;
+        self.listener = None;
+        self.host_config = None;
+        self.join_error = None;
+        self.join_input.clear();
+        self.screen = Screen::Menu;
+    }
+
+    fn start_single(&mut self) {
+        self.close_connection();
+        self.net = None;
+        self.listener = None;
+        self.game = Game::new();
+        self.screen = Screen::Playing;
+    }
+
+    fn start_host_lobby(&mut self) -> Result<(), String> {
+        let listener = TcpListener::bind("0.0.0.0:7777")
+            .or_else(|_| TcpListener::bind("0.0.0.0:0"))
+            .map_err(|e| format!("не удалось открыть порт: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("ошибка сокета: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("ошибка адреса: {e}"))?
+            .port();
+        self.listen_port = port;
+        self.lan_ip = net::detect_lan_ip()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        self.listener = Some(listener);
+        self.host_config = Some(self.host_opts.config(random_seed()));
+        self.join_error = None;
+        self.screen = Screen::Lobby;
+        Ok(())
+    }
+
+    fn try_join(&mut self) {
+        match join_host(&self.join_input) {
+            Ok((conn, config)) => {
+                self.game = new_match_game(&config);
+                self.net = Some(NetState::new(Role::Client, config, conn));
+                self.join_error = None;
+                self.join_input.clear();
+                self.last_timer_tick = 0;
+                self.screen = Screen::Playing;
+            }
+            Err(err) => {
+                self.join_error = Some(err);
+            }
+        }
+    }
+
+    fn pump_network(&mut self) -> bool {
+        let mut dirty = false;
+        if self.screen == Screen::Lobby {
+            let accepted = if let Some(listener) = self.listener.as_ref() {
+                match listener.accept() {
+                    Ok((stream, _)) => Some(stream),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            if let Some(stream) = accepted {
+                if let Ok(mut conn) = NetConn::new(stream) {
+                    if let Some(config) = self.host_config.clone() {
+                        conn.send(&NetMsg::Start(config.clone()));
+                        conn.flush();
+                        self.listener = None;
+                        self.host_config = None;
+                        self.game = new_match_game(&config);
+                        self.net = Some(NetState::new(Role::Host, config, conn));
+                        self.last_timer_tick = 0;
+                        self.join_error = None;
+                        self.screen = Screen::Playing;
+                        dirty = true;
+                    }
+                }
+            }
+            if self.screen == Screen::Lobby {
+                return dirty;
+            }
         }
 
-        if event::poll(Duration::from_millis(100))? {
+        let mut messages = Vec::new();
+        let mut disconnected = false;
+        if let Some(net) = self.net.as_mut() {
+            messages = net.conn.poll();
+            disconnected = net.conn.is_disconnected();
+        }
+        for msg in messages {
+            self.handle_net_msg(msg);
+            dirty = true;
+        }
+        if disconnected && self.net.as_ref().map(|n| !n.finished).unwrap_or(false) {
+            self.handle_peer_left();
+            dirty = true;
+        }
+
+        if self.screen == Screen::Playing {
+            if self.game.time_limit > 0 {
+                let elapsed = self
+                    .game
+                    .started_at
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0);
+                if elapsed != self.last_timer_tick {
+                    self.last_timer_tick = elapsed;
+                    dirty = true;
+                }
+            }
+            let mut send_cursor = None;
+            if let Some(net) = self.net.as_mut() {
+                if !net.finished && !self.game.game_over {
+                    if let Some((hx, hy)) = self.game.hover {
+                        if net.last_cursor_sent != Some((hx, hy)) {
+                            let now = Instant::now();
+                            let due = net
+                                .last_cursor_at
+                                .map(|t| now.duration_since(t) >= Duration::from_millis(50))
+                                .unwrap_or(true);
+                            if due {
+                                net.last_cursor_sent = Some((hx, hy));
+                                net.last_cursor_at = Some(now);
+                                send_cursor = Some((hx, hy));
+                            }
+                        }
+                    }
+                }
+                if let Some((hx, hy)) = send_cursor {
+                    net.send(NetMsg::Cursor { x: hx, y: hy });
+                }
+                net.conn.flush();
+            }
+            let timeout_due = self.game.time_limit > 0
+                && !self.game.game_over
+                && self.net.as_ref().map(|n| !n.finished).unwrap_or(false)
+                && self.game.time_expired();
+            if timeout_due {
+                self.handle_timeout();
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    fn handle_net_msg(&mut self, msg: NetMsg) {
+        if let NetMsg::Start(config) = msg {
+            if self.net.as_ref().map(|n| n.role) == Some(Role::Client) {
+                if let Some(net) = self.net.as_mut() {
+                    net.reset_match(config.clone());
+                }
+                self.game = new_match_game(&config);
+                self.screen = Screen::Playing;
+                self.last_timer_tick = 0;
+            }
+            return;
+        }
+        if matches!(msg, NetMsg::Quit) {
+            self.handle_peer_left();
+            return;
+        }
+        let Some(role) = self.net.as_ref().map(|n| n.role) else {
+            return;
+        };
+        let Some(mode) = self.net.as_ref().map(|n| n.config.mode) else {
+            return;
+        };
+        let Some(net) = self.net.as_mut() else {
+            return;
+        };
+        let game = &mut self.game;
+        match (role, mode) {
+            (_, NetMode::Duel) => match msg {
+                NetMsg::Progress { opened, total } => {
+                    game.peer_progress = Some((opened, total));
+                }
+                NetMsg::DuelWin => {
+                    if !net.finished {
+                        net.finished = true;
+                        game.game_over = true;
+                        game.popup_visible = true;
+                        game.pressed = None;
+                        game.net_note = Some(format!(
+                            "Поражение: соперник открыл всё первым. Время: {:.1}с",
+                            net.match_started.elapsed().as_secs_f64()
+                        ));
+                    }
+                }
+                NetMsg::DuelLose { x, y } => {
+                    if !net.finished {
+                        net.finished = true;
+                        game.game_over = true;
+                        game.popup_visible = true;
+                        game.pressed = None;
+                        game.net_note = Some(format!(
+                            "Победа! Соперник подорвался на мине ({}, {}). Время: {:.1}с",
+                            x,
+                            y,
+                            net.match_started.elapsed().as_secs_f64()
+                        ));
+                    }
+                }
+                NetMsg::Timeout => {
+                    if !net.finished {
+                        net.finished = true;
+                        game.game_over = true;
+                        game.popup_visible = true;
+                        game.net_note = Some("Победа: соперник провалил таймер".to_string());
+                    }
+                }
+                NetMsg::Cursor { x, y } => game.peer_cursor = Some((x, y)),
+                _ => {}
+            },
+            (Role::Host, NetMode::Coop) => match msg {
+                NetMsg::ReqReveal { x, y } => coop_host_apply_reveal(game, net, x, y, false),
+                NetMsg::ReqSetFlag { x, y } => coop_host_flag(game, net, x, y),
+                NetMsg::ReqChord { x, y } => coop_host_apply_chord(game, net, x, y, false),
+                NetMsg::Cursor { x, y } => game.peer_cursor = Some((x, y)),
+                _ => {}
+            },
+            (Role::Client, NetMode::Coop) => match msg {
+                NetMsg::SafeZone { x, y } => game.apply_remote_safe_zone(x, y),
+                NetMsg::Reveal { x, y } => game.apply_remote_reveal(x, y),
+                NetMsg::SetFlag { x, y, flag } => game.apply_remote_set_flag(x, y, flag),
+                NetMsg::Chord { .. } => {}
+                NetMsg::Explode { by_host, x, y } => {
+                    let note = if by_host {
+                        "Напарник наступил на мину"
+                    } else {
+                        "Ты наступил на мину"
+                    };
+                    game.force_explode(x, y, Some(note.to_string()));
+                    net.finished = true;
+                }
+                NetMsg::Timeout => {
+                    game.game_over = true;
+                    game.popup_visible = true;
+                    game.pressed = None;
+                    game.net_note = Some("Время вышло".to_string());
+                    net.finished = true;
+                }
+                NetMsg::Cursor { x, y } => game.peer_cursor = Some((x, y)),
+                _ => {}
+            },
+        }
+    }
+
+    fn handle_timeout(&mut self) {
+        let Some(role) = self.net.as_ref().map(|n| n.role) else {
+            return;
+        };
+        let Some(mode) = self.net.as_ref().map(|n| n.config.mode) else {
+            return;
+        };
+        if self.net.as_ref().map(|n| n.finished).unwrap_or(true) || self.game.game_over {
+            return;
+        }
+        if mode == NetMode::Coop && role == Role::Client {
+            return;
+        }
+        let elapsed = self
+            .net
+            .as_ref()
+            .map(|n| n.match_started.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        if let Some(net) = self.net.as_mut() {
+            net.finished = true;
+            match mode {
+                NetMode::Coop => {
+                    net.send(NetMsg::Timeout);
+                    self.game.game_over = true;
+                    self.game.popup_visible = true;
+                    self.game.pressed = None;
+                    self.game.net_note = Some("Время вышло".to_string());
+                }
+                NetMode::Duel => {
+                    net.sent_lose = true;
+                    net.send(NetMsg::Timeout);
+                    self.game.game_over = true;
+                    self.game.popup_visible = true;
+                    self.game.pressed = None;
+                    self.game.net_note =
+                        Some(format!("Поражение: время вышло. Время: {:.1}с", elapsed));
+                }
+            }
+        }
+    }
+
+    fn handle_peer_left(&mut self) {
+        let Some(net) = self.net.as_mut() else {
+            return;
+        };
+        net.conn.close();
+        if !net.finished {
+            net.finished = true;
+            let note = if net.config.mode == NetMode::Duel {
+                "Соперник отключился"
+            } else {
+                "Напарник отключился"
+            };
+            self.game.game_over = true;
+            self.game.popup_visible = true;
+            self.game.pressed = None;
+            self.game.net_note = Some(note.to_string());
+        }
+    }
+
+    fn restart_host_match(&mut self) {
+        let config = if let Some(net) = self.net.as_mut() {
+            if net.role == Role::Host && net.finished && !net.conn.is_disconnected() {
+                let mut cfg = net.config.clone();
+                cfg.seed = random_seed();
+                net.reset_match(cfg.clone());
+                net.send(NetMsg::Start(cfg.clone()));
+                Some(cfg)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(cfg) = config {
+            self.game = new_match_game(&cfg);
+            self.last_timer_tick = 0;
+        }
+    }
+}
+
+fn new_match_game(config: &MatchConfig) -> Game {
+    let path = save_path();
+    let progress = load_with_migration(&path, &legacy_save_paths());
+    Game::with_match_config(config.seed, progress, path, config)
+}
+
+fn join_host(addr_text: &str) -> Result<(NetConn, MatchConfig), String> {
+    let addr = net::parse_join_addr(addr_text)?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|e| format!("не удалось подключиться к {}: {e}", addr))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("ошибка сокета: {e}"))?;
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        stream
+            .read_exact(&mut byte)
+            .map_err(|e| format!("нет ответа от хоста: {e}"))?;
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0]);
+        if line.len() > 4096 {
+            return Err("слишком длинный ответ хоста".to_string());
+        }
+    }
+    let text = String::from_utf8_lossy(&line);
+    let msg =
+        NetMsg::parse(text.trim()).ok_or_else(|| "хост прислал некорректный ответ".to_string())?;
+    let config = match msg {
+        NetMsg::Start(config) => config,
+        _ => return Err("ожидался START от хоста".to_string()),
+    };
+    let _ = stream.set_read_timeout(None);
+    let conn = NetConn::new(stream).map_err(|e| format!("ошибка сокета: {e}"))?;
+    Ok((conn, config))
+}
+
+fn coop_host_apply_reveal(game: &mut Game, net: &mut NetState, x: i32, y: i32, by_host: bool) {
+    if game.game_over {
+        return;
+    }
+    let had_safe_zone = game.safe_zone.is_some();
+    let new_cells = game.reveal_collect(x, y);
+    if !had_safe_zone {
+        if let Some((sx, sy)) = game.safe_zone {
+            net.send(NetMsg::SafeZone { x: sx, y: sy });
+        }
+    }
+    for (cx, cy) in new_cells {
+        net.send(NetMsg::Reveal { x: cx, y: cy });
+    }
+    if game.game_over {
+        let (ex, ey) = game.exploded.unwrap_or((x, y));
+        net.send(NetMsg::Explode {
+            by_host,
+            x: ex,
+            y: ey,
+        });
+        net.finished = true;
+        game.net_note = Some(if by_host {
+            "Ты наступил на мину".to_string()
+        } else {
+            "Напарник наступил на мину".to_string()
+        });
+    }
+}
+
+fn coop_host_apply_chord(game: &mut Game, net: &mut NetState, x: i32, y: i32, by_host: bool) {
+    if game.game_over
+        || !game.generated.contains(&(x, y))
+        || !game.revealed.contains(&(x, y))
+        || game.is_mine(x, y)
+    {
+        return;
+    }
+    let new_cells = game.chord_collect(x, y);
+    net.send(NetMsg::Chord { x, y });
+    for (cx, cy) in new_cells {
+        net.send(NetMsg::Reveal { x: cx, y: cy });
+    }
+    if game.game_over {
+        let (ex, ey) = game.exploded.unwrap_or((x, y));
+        net.send(NetMsg::Explode {
+            by_host,
+            x: ex,
+            y: ey,
+        });
+        net.finished = true;
+        game.net_note = Some(if by_host {
+            "Ты наступил на мину".to_string()
+        } else {
+            "Напарник наступил на мину".to_string()
+        });
+    }
+}
+
+fn coop_host_flag(game: &mut Game, net: &mut NetState, x: i32, y: i32) {
+    if game.game_over || !game.generated.contains(&(x, y)) || game.revealed.contains(&(x, y)) {
+        return;
+    }
+    game.toggle_flag(x, y);
+    let flag = game.flagged.contains(&(x, y));
+    net.send(NetMsg::SetFlag { x, y, flag });
+}
+
+fn duel_after_action(game: &mut Game, net: &mut NetState) {
+    if net.finished {
+        return;
+    }
+    if game.game_over {
+        if !net.sent_lose {
+            net.sent_lose = true;
+            let (ex, ey) = game.exploded.unwrap_or((0, 0));
+            net.send(NetMsg::DuelLose { x: ex, y: ey });
+        }
+        net.finished = true;
+        game.net_note = Some(format!(
+            "Поражение: ты наступил на мину. Время: {:.1}с",
+            net.match_started.elapsed().as_secs_f64()
+        ));
+    } else if game.is_complete() {
+        net.send(NetMsg::DuelWin);
+        net.finished = true;
+        game.game_over = true;
+        game.popup_visible = true;
+        game.pressed = None;
+        game.net_note = Some(format!(
+            "Победа! Время: {:.1}с",
+            net.match_started.elapsed().as_secs_f64()
+        ));
+    } else {
+        let (opened, total) = game.progress_counts();
+        net.send(NetMsg::Progress { opened, total });
+    }
+}
+
+fn duel_local_reveal(game: &mut Game, net: &mut NetState, x: i32, y: i32) {
+    if net.finished || game.game_over {
+        return;
+    }
+    let _ = game.reveal_collect(x, y);
+    duel_after_action(game, net);
+}
+
+fn duel_local_chord(game: &mut Game, net: &mut NetState, x: i32, y: i32) {
+    if net.finished || game.game_over {
+        return;
+    }
+    let _ = game.chord_collect(x, y);
+    duel_after_action(game, net);
+}
+
+fn network_release_press(
+    game: &mut Game,
+    net: &mut NetState,
+    button: MouseButton,
+    cell: Option<(i32, i32)>,
+) {
+    if let Some((px, py, pb)) = game.pressed {
+        if pb == button {
+            game.pressed = None;
+            if cell == Some((px, py)) {
+                match (net.config.mode, net.role) {
+                    (NetMode::Coop, Role::Client) => {
+                        if !game.game_over {
+                            net.send(NetMsg::ReqChord { x: px, y: py });
+                        }
+                    }
+                    (NetMode::Coop, Role::Host) => {
+                        coop_host_apply_chord(game, net, px, py, true);
+                    }
+                    (NetMode::Duel, _) => duel_local_chord(game, net, px, py),
+                }
+            }
+        }
+    }
+}
+
+fn handle_mouse_network(app: &mut App, me: MouseEvent) {
+    let (net_opt, game) = (&mut app.net, &mut app.game);
+    let Some(net) = net_opt.as_mut() else {
+        return;
+    };
+    let cell = generated_cell_at(game, me.column, me.row);
+    game.hover = cell;
+
+    match me.kind {
+        MouseEventKind::ScrollUp => {
+            if me.modifiers.contains(KeyModifiers::CONTROL) {
+                game.zoom_in();
+            } else if me.modifiers.contains(KeyModifiers::SHIFT) {
+                game.camera.0 = game.camera.0.wrapping_sub(SCROLL_STEP);
+            } else {
+                game.camera.1 = game.camera.1.wrapping_sub(SCROLL_STEP);
+            }
+            game.hover = generated_cell_at(game, me.column, me.row);
+            return;
+        }
+        MouseEventKind::ScrollDown => {
+            if me.modifiers.contains(KeyModifiers::CONTROL) {
+                game.zoom_out();
+            } else if me.modifiers.contains(KeyModifiers::SHIFT) {
+                game.camera.0 = game.camera.0.wrapping_add(SCROLL_STEP);
+            } else {
+                game.camera.1 = game.camera.1.wrapping_add(SCROLL_STEP);
+            }
+            game.hover = generated_cell_at(game, me.column, me.row);
+            return;
+        }
+        MouseEventKind::ScrollLeft => {
+            game.camera.0 = game.camera.0.wrapping_sub(SCROLL_STEP);
+            game.hover = generated_cell_at(game, me.column, me.row);
+            return;
+        }
+        MouseEventKind::ScrollRight => {
+            game.camera.0 = game.camera.0.wrapping_add(SCROLL_STEP);
+            game.hover = generated_cell_at(game, me.column, me.row);
+            return;
+        }
+        MouseEventKind::Down(MouseButton::Middle) => {
+            game.dragging = Some(Drag::new(me.column, me.row));
+            game.pressed = None;
+            return;
+        }
+        MouseEventKind::Up(MouseButton::Middle) => {
+            game.dragging = None;
+            return;
+        }
+        MouseEventKind::Drag(MouseButton::Middle) => {
+            game.apply_drag(me.column, me.row);
+            game.hover = generated_cell_at(game, me.column, me.row);
+            return;
+        }
+        _ => {}
+    }
+
+    if game.game_over {
+        game.pressed = None;
+        return;
+    }
+
+    match me.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some((gx, gy)) = cell {
+                if game.revealed.contains(&(gx, gy)) {
+                    if !game.is_mine(gx, gy) && game.count_mines(gx, gy) > 0 {
+                        game.pressed = Some((gx, gy, MouseButton::Left));
+                    }
+                } else {
+                    match (net.config.mode, net.role) {
+                        (NetMode::Coop, Role::Client) => {
+                            net.send(NetMsg::ReqReveal { x: gx, y: gy });
+                        }
+                        (NetMode::Coop, Role::Host) => {
+                            coop_host_apply_reveal(game, net, gx, gy, true);
+                        }
+                        (NetMode::Duel, _) => duel_local_reveal(game, net, gx, gy),
+                    }
+                }
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            network_release_press(game, net, MouseButton::Left, cell);
+        }
+        MouseEventKind::Down(MouseButton::Right) => {
+            if let Some((gx, gy)) = cell {
+                if game.revealed.contains(&(gx, gy)) {
+                    if !game.is_mine(gx, gy) && game.count_mines(gx, gy) > 0 {
+                        game.pressed = Some((gx, gy, MouseButton::Right));
+                    }
+                } else {
+                    match (net.config.mode, net.role) {
+                        (NetMode::Coop, Role::Client) => {
+                            net.send(NetMsg::ReqSetFlag { x: gx, y: gy });
+                        }
+                        (NetMode::Coop, Role::Host) => {
+                            coop_host_flag(game, net, gx, gy);
+                        }
+                        (NetMode::Duel, _) => game.toggle_flag(gx, gy),
+                    }
+                }
+            }
+        }
+        MouseEventKind::Up(MouseButton::Right) => {
+            network_release_press(game, net, MouseButton::Right, cell);
+        }
+        _ => {}
+    }
+}
+
+fn handle_app_mouse(app: &mut App, me: MouseEvent) {
+    if app.screen != Screen::Playing {
+        return;
+    }
+    if app.net.is_none() {
+        handle_mouse(&mut app.game, me);
+    } else {
+        handle_mouse_network(app, me);
+    }
+}
+
+fn handle_playing_key(app: &mut App, key: KeyEvent) -> bool {
+    if app.net.is_none() {
+        return handle_key(&mut app.game, key);
+    }
+    let finished = app.net.as_ref().map(|n| n.finished).unwrap_or(false);
+    let is_host = app
+        .net
+        .as_ref()
+        .map(|n| n.role == Role::Host)
+        .unwrap_or(false);
+    let code = normalize_key_code(key.code);
+    match code {
+        KeyCode::Char('q') => {
+            app.close_connection();
+            return true;
+        }
+        KeyCode::Esc => {
+            app.leave_to_menu();
+            return false;
+        }
+        KeyCode::Char('m') if finished => {
+            app.leave_to_menu();
+            return false;
+        }
+        KeyCode::Char('r') => {
+            if finished && is_host {
+                app.restart_host_match();
+            }
+            return false;
+        }
+        _ => {}
+    }
+    let _ = handle_key(&mut app.game, key);
+    false
+}
+
+fn handle_app_key(app: &mut App, key: KeyEvent) -> bool {
+    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        return false;
+    }
+    let raw_ctrl_c = matches!(key.code, KeyCode::Char('\u{3}'));
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) || raw_ctrl_c;
+    if ctrl && normalize_key_code(key.code) == KeyCode::Char('c') {
+        app.close_connection();
+        return true;
+    }
+
+    match app.screen {
+        Screen::Menu => {
+            let items = 4usize;
+            match normalize_key_code(key.code) {
+                KeyCode::Esc | KeyCode::Char('q') => true,
+                KeyCode::Char('w') | KeyCode::Up => {
+                    app.menu_sel = (app.menu_sel + items - 1) % items;
+                    false
+                }
+                KeyCode::Char('s') | KeyCode::Down => {
+                    app.menu_sel = (app.menu_sel + 1) % items;
+                    false
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    match app.menu_sel {
+                        0 => app.start_single(),
+                        1 => {
+                            app.host_opts = HostOptions::new();
+                            app.join_error = None;
+                            app.screen = Screen::HostSetup;
+                        }
+                        2 => {
+                            app.join_input.clear();
+                            app.join_error = None;
+                            app.screen = Screen::JoinInput;
+                        }
+                        _ => return true,
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+        Screen::HostSetup => match normalize_key_code(key.code) {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.screen = Screen::Menu;
+                false
+            }
+            KeyCode::Char('w') | KeyCode::Up => {
+                app.host_opts.focus = (app.host_opts.focus + 5) % 6;
+                false
+            }
+            KeyCode::Char('s') | KeyCode::Down => {
+                app.host_opts.focus = (app.host_opts.focus + 1) % 6;
+                false
+            }
+            KeyCode::Char('a') | KeyCode::Left => {
+                app.host_opts.adjust(-1);
+                false
+            }
+            KeyCode::Char('d') | KeyCode::Right => {
+                app.host_opts.adjust(1);
+                false
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if app.host_opts.focus >= 5 {
+                    if let Err(err) = app.start_host_lobby() {
+                        app.join_error = Some(err);
+                    }
+                } else {
+                    app.host_opts.adjust(1);
+                }
+                false
+            }
+            _ => false,
+        },
+        Screen::JoinInput => match key.code {
+            KeyCode::Esc => {
+                app.screen = Screen::Menu;
+                app.join_error = None;
+                false
+            }
+            KeyCode::Enter => {
+                app.try_join();
+                false
+            }
+            KeyCode::Backspace => {
+                app.join_input.pop();
+                false
+            }
+            KeyCode::Char(c) if !ctrl && !c.is_control() => {
+                if app.join_input.len() < 64 {
+                    app.join_input.push(c);
+                }
+                false
+            }
+            _ => false,
+        },
+        Screen::Lobby => match normalize_key_code(key.code) {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.leave_to_menu();
+                false
+            }
+            _ => false,
+        },
+        Screen::Playing => handle_playing_key(app, key),
+    }
+}
+
+fn centered_panel(area: Rect, max_w: u16, max_h: u16) -> Rect {
+    if area.width == 0 || area.height == 0 {
+        return area;
+    }
+    let w = max_w
+        .min(area.width.saturating_sub(2).max(1))
+        .min(area.width);
+    let h = max_h
+        .min(area.height.saturating_sub(2).max(1))
+        .min(area.height);
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
+
+fn render_panel(f: &mut Frame, area: Rect, title: &str, lines: Vec<Line<'static>>) {
+    f.render_widget(Clear, area);
+    let bg_style = Style::default().bg(POPUP_BG);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title.to_string())
+        .title_alignment(Alignment::Center)
+        .border_style(Style::default().fg(Color::Cyan))
+        .style(bg_style);
+    let para = Paragraph::new(Text::from(lines))
+        .style(bg_style)
+        .wrap(Wrap { trim: false })
+        .block(block);
+    f.render_widget(para, area);
+}
+
+fn draw_menu(f: &mut Frame, app: &App) {
+    let area = centered_panel(f.area(), 62, 14);
+    let items = [
+        "Одиночная игра",
+        "Создать комнату (Host)",
+        "Подключиться (Join)",
+        "Выход",
+    ];
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Бесконечный сапёр",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    for (i, item) in items.iter().enumerate() {
+        let style = if i == app.menu_sel {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let prefix = if i == app.menu_sel { "  > " } else { "    " };
+        lines.push(Line::from(Span::styled(format!("{prefix}{item}"), style)));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  ↑/↓ или W/S: выбор | Enter: ОК | q: выход",
+        Style::default().fg(Color::DarkGray),
+    )));
+    render_panel(f, area, " INFINITE MINESWEEPER ", lines);
+}
+
+fn draw_host_setup(f: &mut Frame, app: &App) {
+    let area = centered_panel(f.area(), 74, 17);
+    let o = &app.host_opts;
+    let labels = [
+        format!("Режим: {}", o.mode_label()),
+        format!("Поле: {}", o.field_label()),
+        format!("Плотность мин: {}", o.density_label()),
+        format!("Усложнение: {}", o.hard_label()),
+        format!("Таймер: {}", o.time_label()),
+        "Создать комнату".to_string(),
+    ];
+    let mut lines = vec![Line::from("")];
+    for (i, label) in labels.iter().enumerate() {
+        let selected = i == o.focus;
+        let style = if selected {
+            Style::default()
+                .fg(Color::Yellow)
+                .bg(POPUP_BG)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray).bg(POPUP_BG)
+        };
+        let prefix = if selected { "  > " } else { "    " };
+        lines.push(Line::from(Span::styled(format!("{prefix}{label}"), style)));
+    }
+    lines.push(Line::from(""));
+    if let Some(err) = &app.join_error {
+        lines.push(Line::from(Span::styled(
+            format!("  Ошибка: {}", err),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "  ←/→ или A/D: изменить | ↑/↓: пункт | Enter: создать | Esc: назад",
+        Style::default().fg(Color::DarkGray),
+    )));
+    render_panel(f, area, " СОЗДАТЬ КОМНАТУ (HOST) ", lines);
+}
+
+fn draw_join_input(f: &mut Frame, app: &App) {
+    let area = centered_panel(f.area(), 72, 13);
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Введите адрес хоста (IP[:порт]):",
+            Style::default().fg(Color::Gray),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  > {}_", app.join_input),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    if let Some(err) = &app.join_error {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", err),
+            Style::default().fg(Color::Red),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  Пустой ввод + Enter = 127.0.0.1:7777",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  Enter: подключиться | Backspace: стереть | Esc: назад",
+        Style::default().fg(Color::DarkGray),
+    )));
+    render_panel(f, area, " ПОДКЛЮЧИТЬСЯ (JOIN) ", lines);
+}
+
+fn draw_lobby(f: &mut Frame, app: &App) {
+    let area = centered_panel(f.area(), 78, 15);
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Ожидание подключения игрока...",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!(
+                "  Для друга в сети (LAN): {}:{}",
+                app.lan_ip, app.listen_port
+            ),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!("  Для 2-го окна на этом ПК: 127.0.0.1:{}", app.listen_port),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    if let Some(cfg) = &app.host_config {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  Режим: {} | Поле: {} | Мины: {}% | Таймер: {}",
+                cfg.mode.title(),
+                if cfg.infinite {
+                    "бесконечное".to_string()
+                } else {
+                    format!("{}×{}", cfg.width, cfg.height)
+                },
+                cfg.density,
+                if cfg.time_limit == 0 {
+                    "без".to_string()
+                } else {
+                    format!("{}с", cfg.time_limit)
+                }
+            ),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  Esc / q — отменить ожидание",
+        Style::default().fg(Color::DarkGray),
+    )));
+    render_panel(f, area, " ЛОББИ ", lines);
+}
+
+fn draw_app(f: &mut Frame, app: &mut App) {
+    match app.screen {
+        Screen::Menu => draw_menu(f, app),
+        Screen::HostSetup => draw_host_setup(f, app),
+        Screen::JoinInput => draw_join_input(f, app),
+        Screen::Lobby => draw_lobby(f, app),
+        Screen::Playing => draw_ui(f, &mut app.game),
+    }
+}
+
+fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
+    let mut dirty = true;
+    loop {
+        if app.pump_network() {
+            dirty = true;
+        }
+        if dirty {
+            terminal.draw(|f| draw_app(f, app))?;
+            dirty = false;
+        }
+        let timeout = if app.network_active() {
+            Duration::from_millis(25)
+        } else {
+            Duration::from_millis(100)
+        };
+        if event::poll(timeout)? {
             dirty = true;
             loop {
                 match event::read()? {
                     Event::Key(key) => {
-                        if handle_key(game, key) {
+                        if handle_app_key(app, key) {
                             return Ok(());
                         }
                     }
-                    Event::Mouse(me) => handle_mouse(game, me),
+                    Event::Mouse(me) => handle_app_mouse(app, me),
                     Event::Resize(_, _) => {}
                     _ => {}
                 }
@@ -1371,9 +2846,9 @@ fn main() -> io::Result<()> {
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
-    let mut game = Game::new();
-    let result = run_app(&mut terminal, &mut game);
-    game.save_progress();
+    let mut app = App::new();
+    let result = run_app(&mut terminal, &mut app);
+    app.game.save_progress();
     result
 }
 
@@ -1981,6 +3456,131 @@ mod tests {
         g.zoom_out();
         assert_eq!(g.scale, 1);
         assert_eq!(g.camera, cam_at_min);
+    }
+
+    #[test]
+    fn coop_sync_safe_zone_and_set_flag_over_localhost() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_stream = TcpStream::connect(addr).unwrap();
+        let (host_stream, _) = listener.accept().unwrap();
+        let mut host_conn = NetConn::new(host_stream).unwrap();
+        let mut client_conn = NetConn::new(client_stream).unwrap();
+
+        let config = MatchConfig {
+            seed: 77,
+            mode: NetMode::Coop,
+            infinite: false,
+            width: 16,
+            height: 12,
+            density: 15,
+            hard_mode: false,
+            time_limit: 0,
+        };
+        let host_path = temp_save_path("coop-host");
+        let client_path = temp_save_path("coop-client");
+        let mut host_game =
+            Game::with_match_config(config.seed, Progress::default(), host_path.clone(), &config);
+        let mut client_game = Game::with_match_config(
+            config.seed,
+            Progress::default(),
+            client_path.clone(),
+            &config,
+        );
+
+        // Host performs the first reveal and broadcasts SAFE_ZONE, then every REVEAL.
+        let new_cells = host_game.reveal_collect(0, 0);
+        assert!(!new_cells.is_empty());
+        let (sx, sy) = host_game.safe_zone.unwrap();
+        host_conn.send(&NetMsg::SafeZone { x: sx, y: sy });
+        for &(cx, cy) in &new_cells {
+            host_conn.send(&NetMsg::Reveal { x: cx, y: cy });
+        }
+
+        // Host fixes a closed cell flag and sends explicit SET_FLAG state.
+        let mut closed: Vec<(i32, i32)> = host_game
+            .generated
+            .iter()
+            .copied()
+            .filter(|&(x, y)| !host_game.revealed.contains(&(x, y)))
+            .collect();
+        closed.sort_unstable();
+        let (fx, fy) = closed[0];
+        host_game.toggle_flag(fx, fy);
+        let expected_flag = host_game.flagged.contains(&(fx, fy));
+        assert!(expected_flag);
+        host_conn.send(&NetMsg::SetFlag {
+            x: fx,
+            y: fy,
+            flag: expected_flag,
+        });
+        host_conn.flush();
+
+        let expected_msgs = 1 + new_cells.len() + 1;
+        let mut received = Vec::new();
+        let started = Instant::now();
+        while received.len() < expected_msgs && started.elapsed() < Duration::from_secs(2) {
+            received.extend(client_conn.poll());
+            if received.len() < expected_msgs {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(received.len(), expected_msgs);
+        for msg in received {
+            match msg {
+                NetMsg::SafeZone { x, y } => client_game.apply_remote_safe_zone(x, y),
+                NetMsg::Reveal { x, y } => client_game.apply_remote_reveal(x, y),
+                NetMsg::SetFlag { x, y, flag } => client_game.apply_remote_set_flag(x, y, flag),
+                other => panic!("unexpected message: {:?}", other),
+            }
+        }
+        assert_eq!(client_game.safe_zone, host_game.safe_zone);
+        assert_eq!(client_game.revealed, host_game.revealed);
+        assert_eq!(client_game.flagged, host_game.flagged);
+
+        // Client request -> host applies and replies with authoritative state.
+        client_conn.send(&NetMsg::ReqSetFlag { x: fx, y: fy });
+        client_conn.flush();
+        let mut reqs = Vec::new();
+        let started = Instant::now();
+        while reqs.is_empty() && started.elapsed() < Duration::from_secs(2) {
+            reqs.extend(host_conn.poll());
+            if reqs.is_empty() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(reqs, vec![NetMsg::ReqSetFlag { x: fx, y: fy }]);
+
+        host_game.toggle_flag(fx, fy);
+        let flag_now = host_game.flagged.contains(&(fx, fy));
+        assert!(!flag_now);
+        host_conn.send(&NetMsg::SetFlag {
+            x: fx,
+            y: fy,
+            flag: flag_now,
+        });
+        host_conn.flush();
+        let mut replies = Vec::new();
+        let started = Instant::now();
+        while replies.is_empty() && started.elapsed() < Duration::from_secs(2) {
+            replies.extend(client_conn.poll());
+            if replies.is_empty() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(
+            replies,
+            vec![NetMsg::SetFlag {
+                x: fx,
+                y: fy,
+                flag: flag_now,
+            }]
+        );
+        client_game.apply_remote_set_flag(fx, fy, flag_now);
+        assert_eq!(client_game.flagged, host_game.flagged);
+
+        let _ = fs::remove_file(host_path);
+        let _ = fs::remove_file(client_path);
     }
 
     #[test]
